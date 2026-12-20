@@ -1,0 +1,10 @@
+/app/build/
+/build/
+/.gradle/
+/local.properties
+__pycache__/
+*.py[cod]
+*.apk
+*.mp4
+*.log
+.env
