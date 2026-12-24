@@ -14,15 +14,32 @@ def frame(i,n,size,digest,name,part,magic=b'VD02'):
  for x,y in [(16,16),(816,16),(816,816),(16,816)]:dr.rectangle((x-8,y-8,x+7,y+7),fill=0)
  return im
 
+def write_video(path, frames, fps, size, pix_fmt):
+ cmd=[FF,'-hide_banner','-loglevel','error','-y','-f','rawvideo','-pix_fmt',pix_fmt,'-s',size,'-r',str(fps),'-i','pipe:0','-an','-c:v','libx264','-preset','veryfast','-crf','12','-pix_fmt','yuv420p','-r','30','-movflags','+faststart',path]
+ proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+ for image in frames:proc.stdin.write(image.tobytes())
+ proc.stdin.close();err=proc.stderr.read();code=proc.wait()
+ if code!=0:raise RuntimeError(err.decode(errors='replace'))
+
 def main():
- p=argparse.ArgumentParser(description='Создать видео для автономной оптической передачи файла');p.add_argument('input');p.add_argument('output');p.add_argument('--fps',type=float,default=9.3);p.add_argument('--fec2',action='store_true');a=p.parse_args();
+ p=argparse.ArgumentParser(description='Создать видео для автономной оптической передачи файла');p.add_argument('input');p.add_argument('output');p.add_argument('--fps',type=float,default=9.3);p.add_argument('--fec2',action='store_true');p.add_argument('--profile',choices=['vd02','vd03','vd04'],default=None);p.add_argument('--overhead',type=float,default=0.25);p.add_argument('--tiles',action='store_true');p.add_argument('--colors',type=int,choices=[2,4],default=2);a=p.parse_args();
  if not FF:raise RuntimeError('FFmpeg not found on PATH')
  if not (1<=a.fps<=15):raise ValueError('fps must be between 1 and 15')
  data=open(a.input,'rb').read();name=os.path.basename(a.input).encode('utf-8');
  if not data or len(data)>MAX_SIZE:raise ValueError('input must be 1 byte to 16 MiB')
  if not name or len(name)>63:raise ValueError('UTF-8 filename must be at most 63 bytes')
+ profile=a.profile or ('vd03' if a.fec2 else 'vd02')
+ start=time.monotonic()
+ if profile=='vd04':
+  from vd04 import build_packets, render_packet
+  packets,meta=build_packets(data,name,overhead=a.overhead,tiles=a.tiles,colors=a.colors)
+  pix='rgb24' if a.colors==4 else 'gray'
+  frames=[render_packet(packet, colors=a.colors) for packet in packets]
+  write_video(a.output, frames, a.fps, '1600x900', pix)
+  meta.update({'fps':a.fps,'duration_seconds':len(frames)/a.fps,'original_bytes':len(data),'filename':name.decode(),'mp4_bytes':os.path.getsize(a.output),'seconds':round(time.monotonic()-start,2)})
+  print(json.dumps(meta,ensure_ascii=False));return
  digest=hashlib.sha256(data).digest();parts=[data[i:i+CAP] for i in range(0,len(data),CAP)];n=len(parts)
- if a.fec2:
+ if profile=='vd03':
   from visual_parity import build_parity
   parity=build_parity(parts,CAP);magic=b'VD03'
  else:
@@ -31,9 +48,7 @@ def main():
    out=parity[i%GROUPS]
    for j,b in enumerate(part):out[j]^=b
   parity=[bytes(x) for x in parity];magic=b'VD02'
- frames=parts+parity;cmd=[FF,'-hide_banner','-loglevel','error','-y','-f','rawvideo','-pix_fmt','gray','-s','832x832','-r',str(a.fps),'-i','pipe:0','-an','-c:v','libx264','-preset','veryfast','-crf','12','-pix_fmt','yuv420p','-r','30','-movflags','+faststart',a.output];start=time.monotonic();proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
- for i,part in enumerate(frames):proc.stdin.write(frame(i,n,len(data),digest,name,part,magic).tobytes())
- proc.stdin.close();err=proc.stderr.read();code=proc.wait();
- if code!=0:raise RuntimeError(err.decode(errors='replace'))
+ frames=[frame(i,n,len(data),digest,name,part,magic) for i,part in enumerate(parts+parity)]
+ write_video(a.output, frames, a.fps, '832x832', 'gray')
  print(json.dumps({'format':magic.decode('ascii'),'data_frames':n,'parity_frames':len(parity),'fps':a.fps,'duration_seconds':len(frames)/a.fps,'original_bytes':len(data),'payload_per_frame':CAP,'filename':name.decode(),'sha256':digest.hex(),'mp4_bytes':os.path.getsize(a.output),'seconds':round(time.monotonic()-start,2)},ensure_ascii=False))
 if __name__=='__main__':main()
