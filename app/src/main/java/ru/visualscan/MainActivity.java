@@ -25,6 +25,7 @@ public class MainActivity extends Activity {
     PermissionRequest pendingCamera;
     ValueCallback<Uri[]> chooser;
     byte[] pendingSave;
+    NativeCamera nativeCamera;
 
     @Override
     public void onCreate(Bundle b) {
@@ -39,6 +40,7 @@ public class MainActivity extends Activity {
         s.setDomStorageEnabled(true);
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(true);
+        nativeCamera = new NativeCamera(this, web);
         web.addJavascriptInterface(new Bridge(), "AndroidBridge");
         web.setWebViewClient(new WebViewClient() {
             @Override
@@ -106,6 +108,15 @@ public class MainActivity extends Activity {
             }
             pendingCamera = null;
         }
+        if (code == 8 && g.length > 0 && g[0] == PackageManager.PERMISSION_GRANTED && nativeCamera != null) {
+            nativeCamera.start();
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (nativeCamera != null) nativeCamera.stop();
     }
 
     @Override
@@ -142,6 +153,16 @@ public class MainActivity extends Activity {
             if (++logCount > 10) return;
             if (event == null || !event.matches("[a-z_]{1,32}")) return;
             android.util.Log.i("VisualScanDiag", event + " a=" + a + " b=" + b + " c=" + c + " d=" + d);
+        }
+
+        @android.webkit.JavascriptInterface
+        public void startNative() {
+            runOnUiThread(() -> nativeCamera.start());
+        }
+
+        @android.webkit.JavascriptInterface
+        public void stopNative() {
+            runOnUiThread(() -> nativeCamera.stop());
         }
 
         @android.webkit.JavascriptInterface

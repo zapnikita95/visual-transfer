@@ -14,29 +14,31 @@ def frame(i,n,size,digest,name,part,magic=b'VD02'):
  for x,y in [(16,16),(816,16),(816,816),(16,816)]:dr.rectangle((x-8,y-8,x+7,y+7),fill=0)
  return im
 
-def write_video(path, frames, fps, size, pix_fmt):
- cmd=[FF,'-hide_banner','-loglevel','error','-y','-f','rawvideo','-pix_fmt',pix_fmt,'-s',size,'-r',str(fps),'-i','pipe:0','-an','-c:v','libx264','-preset','veryfast','-crf','12','-pix_fmt','yuv420p','-r','30','-movflags','+faststart',path]
+def write_video(path, frames, fps, size, pix_fmt, out_pix='yuv420p'):
+ cmd=[FF,'-hide_banner','-loglevel','error','-y','-f','rawvideo','-pix_fmt',pix_fmt,'-s',size,'-r',str(fps),'-i','pipe:0','-an','-c:v','libx264','-preset','veryfast','-crf','12','-pix_fmt',out_pix,'-r','30','-movflags','+faststart',path]
  proc=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
  for image in frames:proc.stdin.write(image.tobytes())
  proc.stdin.close();err=proc.stderr.read();code=proc.wait()
  if code!=0:raise RuntimeError(err.decode(errors='replace'))
 
 def main():
- p=argparse.ArgumentParser(description='Создать видео для автономной оптической передачи файла');p.add_argument('input');p.add_argument('output');p.add_argument('--fps',type=float,default=9.3);p.add_argument('--fec2',action='store_true');p.add_argument('--profile',choices=['vd02','vd03','vd04'],default=None);p.add_argument('--overhead',type=float,default=0.25);p.add_argument('--tiles',action='store_true');p.add_argument('--colors',type=int,choices=[2,4],default=2);a=p.parse_args();
+ p=argparse.ArgumentParser(description='Создать видео для автономной оптической передачи файла');p.add_argument('input');p.add_argument('output');p.add_argument('--fps',type=float,default=9.3);p.add_argument('--fec2',action='store_true');p.add_argument('--profile',choices=['vd02','vd03','vd04'],default=None);p.add_argument('--overhead',type=float,default=0.10);p.add_argument('--tiles',action='store_true');p.add_argument('--colors',type=int,choices=[2,4],default=2);p.add_argument('--inner',choices=['hamming','none'],default='hamming');p.add_argument('--interleave',action='store_true');p.add_argument('--grid',choices=['256x144','320x180','384x216','480x270'],default='320x180');p.add_argument('--pix-fmt',choices=['yuv420p','yuv444p'],default='yuv420p');a=p.parse_args();
  if not FF:raise RuntimeError('FFmpeg not found on PATH')
- if not (1<=a.fps<=15):raise ValueError('fps must be between 1 and 15')
+ if not (1<=a.fps<=30):raise ValueError('fps must be between 1 and 30')
  data=open(a.input,'rb').read();name=os.path.basename(a.input).encode('utf-8');
  if not data or len(data)>MAX_SIZE:raise ValueError('input must be 1 byte to 16 MiB')
  if not name or len(name)>63:raise ValueError('UTF-8 filename must be at most 63 bytes')
  profile=a.profile or ('vd03' if a.fec2 else 'vd02')
  start=time.monotonic()
  if profile=='vd04':
-  from vd04 import build_packets, render_packet
-  packets,meta=build_packets(data,name,overhead=a.overhead,tiles=a.tiles,colors=a.colors)
+  from vd04 import build_packets, render_transfer
+  from protocol import geometry_for
+  packets,meta=build_packets(data,name,overhead=a.overhead,tiles=a.tiles,colors=a.colors,inner=a.inner,interleave=a.interleave,grid=a.grid)
+  frames=render_transfer(packets, meta)
+  geo=geometry_for(meta['profile'])
   pix='rgb24' if a.colors==4 else 'gray'
-  frames=[render_packet(packet, colors=a.colors) for packet in packets]
-  write_video(a.output, frames, a.fps, '1600x900', pix)
-  meta.update({'fps':a.fps,'duration_seconds':len(frames)/a.fps,'original_bytes':len(data),'filename':name.decode(),'mp4_bytes':os.path.getsize(a.output),'seconds':round(time.monotonic()-start,2)})
+  write_video(a.output, frames, a.fps, f"{geo['canvas_w']}x{geo['canvas_h']}", pix, a.pix_fmt if a.colors==4 else 'yuv420p')
+  meta.update({'fps':a.fps,'duration_seconds':len(frames)/a.fps,'original_bytes':len(data),'filename':name.decode(),'mp4_bytes':os.path.getsize(a.output),'seconds':round(time.monotonic()-start,2),'canvas':[geo['canvas_w'],geo['canvas_h']]})
   print(json.dumps(meta,ensure_ascii=False));return
  digest=hashlib.sha256(data).digest();parts=[data[i:i+CAP] for i in range(0,len(data),CAP)];n=len(parts)
  if profile=='vd03':

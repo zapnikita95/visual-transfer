@@ -75,8 +75,10 @@
   function locateVd04(rgba, w, h) {
     const mask = new Uint8Array(w * h);
     for (let i = 0, p = 0; i < w * h; i++, p += 4) mask[i] = (rgba[p] < 80 && rgba[p + 1] < 80 && rgba[p + 2] < 80) ? 1 : 0;
+    const minSide = Math.max(10, Math.round(Math.min(w, h) * 0.018));
+    const maxSide = Math.max(48, Math.round(Math.min(w, h) * 0.12));
     const cand = components(mask, w, h).filter(c =>
-      c.bw >= 24 && c.bh >= 24 && c.bw <= 80 && c.bh <= 80 &&
+      c.bw >= minSide && c.bh >= minSide && c.bw <= maxSide && c.bh <= maxSide &&
       c.bw / c.bh > 0.55 && c.bw / c.bh < 1.8 &&
       quietAround(rgba, w, h, c) < 0.12
     );
@@ -91,20 +93,35 @@
     if (!tl) return { points: null, candidates: cand };
     const rest = cand.filter(c => c !== tl);
     if (rest.length < 2) return { points: null, candidates: cand };
-    const tr = rest.reduce((best, c) => (c.x - c.y > best.x - best.y ? c : best), rest[0]);
-    const bl = rest.reduce((best, c) => (c.y - c.x > best.y - best.x ? c : best), rest[0]);
-    const guessedBr = br && br !== tr && br !== bl ? br : rest.reduce((best, c) => (c.x + c.y > best.x + best.y ? c : best), rest[0]);
-    const ordered = orderCorners(tl, tr, guessedBr, bl);
-    return ordered ? { points: ordered, candidates: cand } : { points: null, candidates: cand };
+    const guessedBr = br && br !== tl ? br : rest.reduce((best, c) => {
+      const d = Math.hypot(c.x - tl.x, c.y - tl.y);
+      const bd = Math.hypot(best.x - tl.x, best.y - tl.y);
+      return d > bd ? c : best;
+    }, rest[0]);
+    const others = rest.filter(c => c !== guessedBr);
+    if (others.length < 2) return { points: null, candidates: cand };
+    let best = null, bestScore = 1e18;
+    for (let i = 0; i < others.length; i++) {
+      for (let j = 0; j < others.length; j++) {
+        if (i === j) continue;
+        const ordered = orderCorners(tl, others[i], guessedBr, others[j]);
+        if (!ordered) continue;
+        const width = Math.hypot(others[i].x - tl.x, others[i].y - tl.y);
+        const height = Math.hypot(others[j].x - tl.x, others[j].y - tl.y);
+        const score = Math.abs(width / height - 1.78) + Math.hypot(others[i].x - guessedBr.x, others[i].y - tl.y) / Math.max(width, 1);
+        if (score < bestScore) { bestScore = score; best = ordered; }
+      }
+    }
+    return best ? { points: best, candidates: cand } : { points: null, candidates: cand };
   }
 
   function orderCorners(tl, tr, br, bl) {
     const pts = [tl, tr, br, bl];
     const width = Math.hypot(tr.x - tl.x, tr.y - tl.y);
     const height = Math.hypot(bl.x - tl.x, bl.y - tl.y);
-    if (width < 80 || height < 40) return null;
+    if (width < 40 || height < 24) return null;
     const aspect = width / height;
-    if (aspect < 1.2 || aspect > 2.4) return null;
+    if (aspect < 1.15 || aspect > 2.6) return null;
     return pts.map(p => ({ x: p.x, y: p.y }));
   }
 

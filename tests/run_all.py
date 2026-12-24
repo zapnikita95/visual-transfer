@@ -9,6 +9,11 @@ TESTS = [
     "tests/test_vd04_limits.py",
     "tests/test_end_to_end.py",
     "tests/test_vd04_mp4.py",
+    "tests/test_vd04_tiles.py",
+    "tests/test_vd04_color.py",
+    "tests/test_vd04_optical.py",
+    "tests/test_fec_compare.py",
+    "tests/test_vd04_grid.py",
 ]
 
 

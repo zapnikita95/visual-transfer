@@ -7,10 +7,15 @@
   const diagBox = document.querySelector("#diagnostics");
   const file = document.querySelector("#file");
   const video = document.querySelector("#vid");
+  const hi = document.createElement("canvas");
+  const hiCtx = hi.getContext("2d", { willReadFrequently: true });
 
   let liveStream = null, liveRun = false, liveBusy = false, lastPresented = -1, startedAt = 0;
-  let vd04 = null;
-  const stats = { frames: 0, located: 0, accepted: 0, duplicates: 0, firstPacketMs: null };
+  let vd04 = null, lastHud = 0, cameraInfo = "";
+  const stats = {
+    frames: 0, located: 0, accepted: 0, duplicates: 0, tiles: 0, firstPacketMs: null,
+    locateMs: [], decodeMs: []
+  };
 
   function setStatus(text) { status.textContent = text; }
   function setBar(pct) { bar.style.width = Math.max(0, Math.min(100, pct)) + "%"; }
@@ -18,6 +23,11 @@
     if (n < 1024) return n + " байт";
     if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " КБ";
     return (n / (1024 * 1024)).toFixed(2) + " МБ";
+  }
+  function percentile(values, p) {
+    if (!values.length) return 0;
+    const sorted = values.slice().sort((a, b) => a - b);
+    return sorted[Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * p))];
   }
   function progressVd04() {
     if (!vd04) return "Ищу код на экране.";
@@ -28,8 +38,19 @@
     const speed = elapsed > 0.4 ? Math.round(got * 8 / elapsed) : 0;
     return vd04.name + " · " + humanBytes(vd04.fileSize) + "\nСобрано " + vd04.decoder.have + " из " + vd04.k + " частей · " + pct + "%\nПолезная скорость сейчас около " + speed + " бит/с.";
   }
-
   function resetVd04() { vd04 = null; setBar(0); }
+  function hud(force) {
+    const now = Date.now();
+    if (!force && now - lastHud < 250) return;
+    lastHud = now;
+    diagBox.textContent =
+      "Кадры: " + stats.frames + "; найдено: " + stats.located + "; принято: " + stats.accepted +
+      "; плитки: " + stats.tiles + "; повторы: " + stats.duplicates +
+      (stats.firstPacketMs != null ? "; первый пакет: " + stats.firstPacketMs + " мс" : "") +
+      "\nПоиск p50/p95: " + percentile(stats.locateMs, 0.5).toFixed(1) + "/" + percentile(stats.locateMs, 0.95).toFixed(1) +
+      " мс; decode p50/p95: " + percentile(stats.decodeMs, 0.5).toFixed(1) + "/" + percentile(stats.decodeMs, 0.95).toFixed(1) + " мс" +
+      (cameraInfo ? "\n" + cameraInfo : "");
+  }
 
   async function finishVd04() {
     const out = vd04.decoder.assemble();
@@ -58,17 +79,19 @@
     try { renderPreview(out, vd04.name); } catch (e) { console.error(e); }
   }
 
-  function drawFrame() {
-    const w = liveVideo.videoWidth, h = liveVideo.videoHeight;
+  function grab(source, maxW) {
+    const w = source.videoWidth, h = source.videoHeight;
     if (!w || !h) return null;
-    const width = Math.min(960, w);
+    const width = Math.min(maxW, w);
     const height = Math.round(width * h / w);
-    if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
-    ctx.drawImage(liveVideo, 0, 0, width, height);
-    return { width, height, data: ctx.getImageData(0, 0, width, height).data };
+    const target = maxW > 960 ? hi : canvas;
+    const tctx = maxW > 960 ? hiCtx : ctx;
+    if (target.width !== width || target.height !== height) { target.width = width; target.height = height; }
+    tctx.drawImage(source, 0, 0, width, height);
+    return { width, height, data: tctx.getImageData(0, 0, width, height).data, scale: width / w };
   }
 
-  function acceptVd04(header) {
+  function acceptHeader(header) {
     if (!vd04) {
       vd04 = {
         session: header.session, k: header.k, symbolSize: header.symbolSize, fileSize: header.fileSize,
@@ -80,38 +103,74 @@
       return false;
     }
     const before = vd04.decoder.have;
-    vd04.decoder.add(header.esi, header.payload, header.session);
-    if (vd04.decoder.have === before) stats.duplicates++;
+    const added = vd04.decoder.add(header.esi, header.payload, header.session);
+    if (!added && vd04.decoder.have === before) stats.duplicates++;
     else stats.accepted++;
     return true;
   }
 
+  function acceptDecoded(decoded) {
+    if (!decoded || !decoded.ok) return false;
+    if (decoded.tiles && decoded.tiles.length) {
+      let any = false;
+      for (const tile of decoded.tiles) {
+        stats.tiles++;
+        any = acceptHeader(tile) || any;
+      }
+      return any;
+    }
+    return acceptHeader(decoded.header);
+  }
+
+  function decodeLocated(locateFrame, hiFrame, points) {
+    const t0 = performance.now();
+    let decoded = VTProtocol.decodeVd04Frame(locateFrame.data, locateFrame.width, locateFrame.height, points, 2);
+    if ((!decoded || !decoded.ok) && hiFrame) {
+      const scale = hiFrame.width / locateFrame.width;
+      const hiPoints = points.map(p => ({ x: p.x * scale, y: p.y * scale }));
+      decoded = VTProtocol.decodeVd04Frame(hiFrame.data, hiFrame.width, hiFrame.height, hiPoints, 2);
+    }
+    stats.decodeMs.push(performance.now() - t0);
+    if (stats.decodeMs.length > 120) stats.decodeMs.shift();
+    return decoded;
+  }
+
+  async function maybeFinish() {
+    if (vd04 && vd04.decoder.complete()) {
+      liveRun = false;
+      if (liveStream) liveStream.getTracks().forEach(t => t.stop());
+      liveStream = null;
+      if (window.AndroidBridge && AndroidBridge.stopNative) AndroidBridge.stopNative();
+      await finishVd04();
+      return true;
+    }
+    return false;
+  }
+
   async function processFrame(frameId) {
-    const frame = drawFrame();
-    if (!frame) return;
+    const locateFrame = grab(liveVideo, 960);
+    if (!locateFrame) return;
     stats.frames++;
-    const colors = 2;
-    const found = VTLocate.locateVd04(frame.data, frame.width, frame.height);
+    const t0 = performance.now();
+    const found = VTLocate.locateVd04(locateFrame.data, locateFrame.width, locateFrame.height);
+    stats.locateMs.push(performance.now() - t0);
+    if (stats.locateMs.length > 120) stats.locateMs.shift();
     if (found.points) {
       stats.located++;
-      const decoded = VTProtocol.decodeVd04Frame(frame.data, frame.width, frame.height, found.points, colors);
-      if (decoded && decoded.ok) {
-        acceptVd04(decoded.header);
-        setStatus("Поймал «" + decoded.header.name + "».\n" + progressVd04());
+      const hiFrame = liveVideo.videoWidth > 960 ? grab(liveVideo, Math.min(1600, liveVideo.videoWidth)) : null;
+      const decoded = decodeLocated(locateFrame, hiFrame, found.points);
+      if (acceptDecoded(decoded)) {
+        setStatus("Поймал «" + (vd04 ? vd04.name : decoded.header.name) + "».\n" + progressVd04());
         ctx.strokeStyle = "#7dcea0"; ctx.lineWidth = 3; ctx.beginPath();
         found.points.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
         ctx.closePath(); ctx.stroke();
-        if (vd04 && vd04.decoder.complete()) {
-          liveRun = false;
-          if (liveStream) liveStream.getTracks().forEach(t => t.stop());
-          liveStream = null;
-          await finishVd04();
-        }
+        if (await maybeFinish()) return;
+        hud();
         return;
       }
     }
-    const side = Math.min(frame.width, frame.height);
-    const sx = (frame.width - side) / 2, sy = (frame.height - side) / 2;
+    const side = Math.min(locateFrame.width, locateFrame.height);
+    const sx = (locateFrame.width - side) / 2, sy = (locateFrame.height - side) / 2;
     const tmp = document.createElement("canvas");
     tmp.width = 600; tmp.height = 600;
     const tctx = tmp.getContext("2d", { willReadFrequently: true });
@@ -128,9 +187,11 @@
         liveStream = null;
         await VTLegacy.finish();
       }
+      hud();
       return;
     }
     setStatus(vd04 ? progressVd04() : "Ищу угловые метки. Поместите код в кадр целиком, без спешки.");
+    hud();
   }
 
   function schedule() {
@@ -144,10 +205,7 @@
           liveBusy = true;
           try { await processFrame(id); }
           catch (e) { setStatus("Сбой сканирования: " + e); }
-          finally {
-            liveBusy = false;
-            diagBox.textContent = "Кадры: " + stats.frames + "; найдено: " + stats.located + "; принято: " + stats.accepted + "; повторы: " + stats.duplicates + (stats.firstPacketMs != null ? "; первый пакет: " + stats.firstPacketMs + " мс" : "");
-          }
+          finally { liveBusy = false; hud(); }
         }
         schedule();
       });
@@ -162,29 +220,83 @@
     }
   }
 
+  async function tuneCamera(stream) {
+    const track = stream.getVideoTracks()[0];
+    if (!track) return;
+    const caps = track.getCapabilities ? track.getCapabilities() : {};
+    const advanced = [];
+    if (caps.focusMode && caps.focusMode.includes("continuous")) advanced.push({ focusMode: "continuous" });
+    if (caps.exposureMode && caps.exposureMode.includes("continuous")) advanced.push({ exposureMode: "continuous" });
+    if (caps.whiteBalanceMode && caps.whiteBalanceMode.includes("continuous")) advanced.push({ whiteBalanceMode: "continuous" });
+    try { if (advanced.length) await track.applyConstraints({ advanced }); } catch (e) { console.warn(e); }
+    const settings = track.getSettings ? track.getSettings() : {};
+    cameraInfo = "Камера: " + (settings.width || "?") + "×" + (settings.height || "?") +
+      " · " + (settings.frameRate || "?") + " кадр/с" +
+      (settings.focusMode ? " · фокус " + settings.focusMode : "") +
+      (settings.exposureMode ? " · экспозиция " + settings.exposureMode : "");
+  }
+
+  async function startWebCamera() {
+    if (liveStream) liveStream.getTracks().forEach(t => t.stop());
+    VTLegacy.clearSession();
+    resetVd04();
+    Object.keys(stats).forEach(k => stats[k] = k === "firstPacketMs" ? null : (Array.isArray(stats[k]) ? [] : 0));
+    startedAt = Date.now();
+    lastPresented = -1;
+    liveStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
+      audio: false
+    });
+    await tuneCamera(liveStream);
+    liveVideo.srcObject = liveStream;
+    await liveVideo.play();
+    liveRun = true;
+    setStatus("Камера смотрит. Наведите её на код — можно начинать с любого места ролика.");
+    schedule();
+  }
+
   document.querySelector("#liveStart").onclick = async () => {
-    try {
-      if (liveStream) liveStream.getTracks().forEach(t => t.stop());
-      VTLegacy.clearSession();
-      resetVd04();
-      Object.keys(stats).forEach(k => stats[k] = k === "firstPacketMs" ? null : 0);
-      startedAt = Date.now();
-      lastPresented = -1;
-      liveStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
-      liveVideo.srcObject = liveStream;
-      await liveVideo.play();
-      liveRun = true;
-      setStatus("Камера смотрит. Наведите её на код — можно начинать с любого места ролика.");
-      schedule();
-    } catch (e) {
-      setStatus("Не удалось включить камеру: " + e);
-    }
+    try { await startWebCamera(); }
+    catch (e) { setStatus("Не удалось включить камеру: " + e); }
   };
   document.querySelector("#liveStop").onclick = () => {
     liveRun = false;
     if (liveStream) liveStream.getTracks().forEach(t => t.stop());
     liveStream = null;
+    if (window.AndroidBridge && AndroidBridge.stopNative) AndroidBridge.stopNative();
     setStatus("Камера остановлена. " + (vd04 ? progressVd04() : ""));
+  };
+  const nativeBtn = document.querySelector("#nativeStart");
+  if (nativeBtn) nativeBtn.onclick = async () => {
+    try {
+      if (!window.AndroidBridge || !AndroidBridge.startNative) throw new Error("Нативный тракт доступен только в Android-приложении");
+      liveRun = false;
+      if (liveStream) liveStream.getTracks().forEach(t => t.stop());
+      liveStream = null;
+      VTLegacy.clearSession();
+      resetVd04();
+      startedAt = Date.now();
+      AndroidBridge.startNative();
+      setStatus("Нативная камера читает яркостную плоскость. Наведите телефон на код.");
+    } catch (e) { setStatus(String(e)); }
+  };
+
+  window.VTNative = {
+    onPacket(packet) {
+      try {
+        if (!startedAt) startedAt = Date.now();
+        const header = {
+          session: packet.session, k: packet.k, symbolSize: packet.symbolSize, fileSize: packet.fileSize,
+          name: packet.name, hash: packet.hash, esi: packet.esi,
+          payload: Uint8Array.from(atob(packet.payload), c => c.charCodeAt(0))
+        };
+        acceptHeader(header);
+        setStatus("Поймал «" + header.name + "».\n" + progressVd04());
+        maybeFinish();
+      } catch (e) { setStatus("Нативный пакет не принят: " + e); }
+    },
+    onStatus(text) { setStatus(text); },
+    onCamera(text) { cameraInfo = text; hud(true); }
   };
 
   file.onchange = () => { if (file.files[0]) { video.src = URL.createObjectURL(file.files[0]); video.load(); setStatus("Видео выбрано. Нажмите «Восстановить»."); } };
@@ -203,17 +315,14 @@
           video.onseeked = () => { clearTimeout(timeout); ok(); };
           video.currentTime = t;
         });
-        liveVideo.videoWidth = video.videoWidth;
         const w = video.videoWidth, h = video.videoHeight;
-        const width = Math.min(960, w), height = Math.round(width * h / w);
+        const width = Math.min(1600, w), height = Math.round(width * h / w);
         canvas.width = width; canvas.height = height;
         ctx.drawImage(video, 0, 0, width, height);
         const data = ctx.getImageData(0, 0, width, height).data;
         const found = VTLocate.locateVd04(data, width, height);
-        if (found.points) {
-          const decoded = VTProtocol.decodeVd04Frame(data, width, height, found.points, 2);
-          if (decoded && decoded.ok) acceptVd04(decoded.header);
-        } else {
+        if (found.points) acceptDecoded(VTProtocol.decodeVd04Frame(data, width, height, found.points, 2));
+        else {
           const side = Math.min(w, h);
           const tmp = document.createElement("canvas");
           tmp.width = 600; tmp.height = 600;
