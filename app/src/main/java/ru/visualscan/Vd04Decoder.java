@@ -249,7 +249,6 @@ final class Vd04Decoder {
         CRC32 crc = new CRC32();
         crc.update(bytes, 0, 117);
         long got = ((bytes[117] & 255L) << 24) | ((bytes[118] & 255L) << 16) | ((bytes[119] & 255L) << 8) | (bytes[120] & 255L);
-        if (crc.getValue() != got) return null;
         int nameLen = bytes[17] & 255;
         if (nameLen < 1 || nameLen > 63) return null;
         Packet p = new Packet();
@@ -261,6 +260,9 @@ final class Vd04Decoder {
         p.flags = bytes[16] & 255;
         p.fileSize = u32(bytes, 18);
         if (p.fileSize < 1 || p.fileSize > 16777216 || p.symbolSize != CAP || p.k != (p.fileSize + CAP - 1) / CAP) return null;
+        if (bytes.length < HEADER + p.symbolSize) return null;
+        if ((p.flags & 8) != 0) crc.update(bytes, HEADER, p.symbolSize);
+        if (crc.getValue() != got) return null;
         StringBuilder hash = new StringBuilder();
         for (int i = 22; i < 54; i++) hash.append(String.format("%02x", bytes[i] & 255));
         p.hash = hash.toString();

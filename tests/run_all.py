@@ -5,6 +5,9 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TESTS = [
     "tests/test_protocol_cross.py",
+    "tests/test_vd04_payload_crc.py",
+    "tests/test_vd04_native_crc.py",
+    "tests/test_vd04_striped.py",
     "tests/test_vd04_frame.py",
     "tests/test_vd04_limits.py",
     "tests/test_end_to_end.py",
@@ -21,7 +24,7 @@ def main():
     for test in TESTS:
         print("==", test)
         subprocess.run([sys.executable, str(ROOT / test)], check=True)
-    print("all tests passed")
+    print("All required tests passed. Review optical and loss diagnostics above separately.")
 
 
 if __name__ == "__main__":

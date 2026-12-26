@@ -152,6 +152,7 @@ final class NativeCamera {
                 json.put("session", packet.session);
                 json.put("esi", packet.esi);
                 json.put("k", packet.k);
+                json.put("flags", packet.flags);
                 json.put("symbolSize", packet.symbolSize);
                 json.put("fileSize", packet.fileSize);
                 json.put("name", packet.name);

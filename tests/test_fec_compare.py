@@ -31,7 +31,7 @@ def main():
     for overhead in (0.10, 0.20, 0.30):
         ok, accepted, k = fountain_recover(120000, overhead, 0)
         loss_ok, loss_accepted, _ = fountain_recover(120000, max(overhead, 0.35), 8)
-        results.append({"scheme": "lt-fountain", "overhead": overhead, "ok": ok, "accepted": accepted, "k": k, "loss_ok": loss_ok, "loss_accepted": loss_accepted})
+        results.append({"scheme": "lt-fountain", "overhead": overhead, "ok": ok, "accepted": accepted, "k": k, "loss_overhead": max(overhead, 0.35), "loss_ok": loss_ok, "loss_accepted": loss_accepted})
         assert ok, overhead
     packets, meta = build_packets(bytes(range(256)) * 40, b"cmp.bin", overhead=0.10, inner="none")
     assert meta["symbol_size"] > CAP
@@ -40,7 +40,8 @@ def main():
     packets_c, meta_c = build_packets(bytes(range(256)) * 40, b"cmp.bin", overhead=0.10, colors=4)
     assert meta_c["symbol_size"] > CAP
     print(json.dumps({
-        "ok": True,
+        "required_clean_ok": all(r["ok"] for r in results),
+        "all_loss_cases_ok": all(r["loss_ok"] for r in results),
         "fountain": results,
         "raw_symbol": meta["symbol_size"],
         "hamming_symbol": meta_h["symbol_size"],

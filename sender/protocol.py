@@ -17,6 +17,8 @@ PROFILE_FULLHD = 6
 FLAG_SYSTEMATIC = 1
 FLAG_RAW = 2
 FLAG_INTERLEAVE = 4
+FLAG_PAYLOAD_CRC = 8
+FLAG_STRIPED = 16
 
 COLS = 320
 ROWS = 180
@@ -152,6 +154,7 @@ def pack_header(
     file_size: int,
     digest: bytes,
     name: bytes,
+    payload: bytes = b"",
 ) -> bytes:
     if not name or len(name) > 63:
         raise ValueError("UTF-8 filename must be 1..63 bytes")
@@ -169,16 +172,22 @@ def pack_header(
         digest,
         name.ljust(63, b"\0"),
     )
-    return body + struct.pack(">I", crc32(body))
+    if flags & FLAG_PAYLOAD_CRC and len(payload) != symbol_size:
+        raise ValueError("protected payload must match symbol size")
+    checksum_input = body + payload if flags & FLAG_PAYLOAD_CRC else body
+    return body + struct.pack(">I", crc32(checksum_input))
 
 
 def unpack_header(raw: bytes) -> dict:
     if len(raw) < HEADER_SIZE:
         raise ValueError("short header")
     body, crc = raw[: HEADER_SIZE - 4], struct.unpack(">I", raw[HEADER_SIZE - 4 : HEADER_SIZE])[0]
-    if crc32(body) != crc:
-        raise ValueError("header crc mismatch")
     magic, version, profile, session, esi, k, symbol_size, flags, name_len, file_size, digest, namefield = HEADER.unpack(body)
+    payload = raw[HEADER_SIZE:HEADER_SIZE + symbol_size]
+    if flags & FLAG_PAYLOAD_CRC and len(payload) != symbol_size:
+        raise ValueError("short protected payload")
+    if crc32(body + payload if flags & FLAG_PAYLOAD_CRC else body) != crc:
+        raise ValueError("packet crc mismatch")
     if magic != MAGIC or version != VERSION:
         raise ValueError("unsupported vd04 header")
     name = namefield[:name_len]
@@ -224,7 +233,9 @@ def pack_tile(
         digest,
         name.ljust(63, b"\0"),
     )
-    packet = body + struct.pack(">I", crc32(body)) + payload[:symbol_size].ljust(symbol_size, b"\0")
+    payload = payload[:symbol_size].ljust(symbol_size, b"\0")
+    checksum_input = body + payload if flags & FLAG_PAYLOAD_CRC else body
+    packet = body + struct.pack(">I", crc32(checksum_input)) + payload
     if len(packet) > TILE_BYTES:
         raise ValueError("tile packet overflow")
     return packet.ljust(TILE_BYTES, b"\0")
@@ -234,8 +245,6 @@ def unpack_tile(raw: bytes) -> dict:
     if len(raw) < TILE_HEADER_SIZE:
         raise ValueError("short tile")
     body, crc = raw[: TILE_HEADER_SIZE - 4], struct.unpack(">I", raw[TILE_HEADER_SIZE - 4 : TILE_HEADER_SIZE])[0]
-    if crc32(body) != crc:
-        raise ValueError("tile crc mismatch")
     magic, version, tile, session, esi, k, symbol_size, flags, name_len, file_size, digest, namefield = TILE_HEADER.unpack(body)
     if magic != TILE_MAGIC or version != VERSION:
         raise ValueError("unsupported tile")
@@ -245,6 +254,11 @@ def unpack_tile(raw: bytes) -> dict:
         raise ValueError("bad tile name")
     if k != (file_size + symbol_size - 1) // symbol_size:
         raise ValueError("bad tile k")
+    payload = raw[TILE_HEADER_SIZE:TILE_HEADER_SIZE + symbol_size]
+    if len(payload) != symbol_size:
+        raise ValueError("short tile payload")
+    if crc32(body + payload if flags & FLAG_PAYLOAD_CRC else body) != crc:
+        raise ValueError("tile crc mismatch")
     return {
         "tile": tile,
         "session": session,
@@ -276,11 +290,17 @@ def rng_next(state: int) -> int:
     return u32(state) or 1
 
 
-def fountain_neighbors(esi: int, k: int, session: int) -> list[int]:
+def fountain_neighbors(esi: int, k: int, session: int, flags: int = 0) -> list[int]:
     if k < 1:
         raise ValueError("k must be positive")
     if esi < k:
         return [esi]
+    # Opt-in repair set: cover every source with one of ceil(k/10)
+    # independent interleaved stripes before falling back to legacy LT.
+    # The mapping depends only on the transmitted k and ESI.
+    stripe_count = (k + 9) // 10
+    if flags & FLAG_STRIPED and esi - k < stripe_count:
+        return list(range(esi - k, k, stripe_count))
     state = rng_seed(session, esi)
     state = rng_next(state)
     pick = state % 100
@@ -329,8 +349,8 @@ def xor_bytes(parts: list[bytes]) -> bytes:
     return bytes(out)
 
 
-def encode_symbol(sources: list[bytes], esi: int, session: int) -> bytes:
-    neighbors = fountain_neighbors(esi, len(sources), session)
+def encode_symbol(sources: list[bytes], esi: int, session: int, flags: int = 0) -> bytes:
+    neighbors = fountain_neighbors(esi, len(sources), session, flags)
     return xor_bytes([sources[i] for i in neighbors])
 
 
@@ -343,10 +363,10 @@ class FountainDecoder:
         self.pending: dict[int, tuple[list[int], bytearray]] = {}
         self.have = 0
 
-    def add(self, esi: int, payload: bytes, session: int) -> bool:
+    def add(self, esi: int, payload: bytes, session: int, flags: int = 0) -> bool:
         if len(payload) != self.symbol_size:
             payload = payload[: self.symbol_size].ljust(self.symbol_size, b"\0")
-        neighbors = fountain_neighbors(esi, self.k, session)
+        neighbors = fountain_neighbors(esi, self.k, session, flags)
         data = bytearray(payload)
         reduced: list[int] = []
         for index in neighbors:

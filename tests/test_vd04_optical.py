@@ -69,7 +69,7 @@ def main():
             results[name] = "fail"
             if required:
                 raise
-    print(json.dumps({"ok": True, "cases": results}))
+    print(json.dumps({"required_ok": results["clean"] == "pass", "all_cases_ok": all(v == "pass" for v in results.values()), "cases": results}))
 
 
 if __name__ == "__main__":

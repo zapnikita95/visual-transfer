@@ -35,7 +35,9 @@ def main():
     assert decoder.assemble() == data
     spec = {
         "cases": cases,
-        "header_hex": header.hex(),
+        # The receiver validates a complete packet before returning a symbol.
+        # This is a legacy header-only CRC packet with the original payload.
+        "header_hex": (header + encode_symbol(sources, 0, session)).hex(),
         "name": name.decode(),
         "k": k,
         "file_size": len(data),

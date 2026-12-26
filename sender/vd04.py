@@ -9,6 +9,8 @@ from PIL import Image, ImageDraw
 from protocol import (
     CAP,
     FLAG_INTERLEAVE,
+    FLAG_PAYLOAD_CRC,
+    FLAG_STRIPED,
     FLAG_RAW,
     FLAG_SYSTEMATIC,
     PROFILE_COLOR4,
@@ -140,6 +142,7 @@ def build_packets(
     inner: str = "hamming",
     interleave: bool = False,
     grid: str = "320x180",
+    striped: bool = False,
 ) -> tuple[list, dict]:
     if colors not in (2, 4):
         raise ValueError("colors must be 2 or 4")
@@ -157,7 +160,7 @@ def build_packets(
     sources = split_symbols(data, symbol_size)
     k = len(sources)
     extra = max(8, int(round(k * overhead)))
-    flags_base = (FLAG_RAW if raw else 0) | (FLAG_INTERLEAVE if interleave else 0)
+    flags_base = FLAG_PAYLOAD_CRC | (FLAG_RAW if raw else 0) | (FLAG_INTERLEAVE if interleave else 0) | (FLAG_STRIPED if striped else 0)
     packets: list = []
     if tiles:
         esi = 0
@@ -165,7 +168,7 @@ def build_packets(
         while esi < total:
             state = []
             for tile in range(TILE_COLS * TILE_ROWS):
-                payload = encode_symbol(sources, esi, session)
+                payload = encode_symbol(sources, esi, session, flags_base)
                 flags = flags_base | (FLAG_SYSTEMATIC if esi < k else 0)
                 state.append(
                     pack_tile(
@@ -189,7 +192,7 @@ def build_packets(
         manifest = None
         meta_name = name
         for esi in range(k + extra):
-            payload = encode_symbol(sources, esi, session)
+            payload = encode_symbol(sources, esi, session, flags_base)
             flags = flags_base | (FLAG_SYSTEMATIC if esi < k else 0)
             header = pack_header(
                 profile=profile,
@@ -201,6 +204,7 @@ def build_packets(
                 file_size=len(data),
                 digest=digest,
                 name=name,
+                payload=payload,
             )
             packets.append(header + payload)
     meta = {
@@ -217,6 +221,7 @@ def build_packets(
         "colors": colors,
         "inner": inner,
         "interleave": interleave,
+        "striped": striped,
         "grid": grid,
         "tile_grid": [TILE_COLS, TILE_ROWS, TILE_W, TILE_H],
         "name": meta_name.decode("utf-8"),
@@ -246,10 +251,11 @@ def frames_for_file(
     inner: str = "hamming",
     interleave: bool = False,
     grid: str = "320x180",
+    striped: bool = False,
 ):
     data = open(path, "rb").read()
     name = os.path.basename(path).encode("utf-8")
     packets, meta = build_packets(
-        data, name, overhead=overhead, tiles=tiles, colors=colors, inner=inner, interleave=interleave, grid=grid
+        data, name, overhead=overhead, tiles=tiles, colors=colors, inner=inner, interleave=interleave, grid=grid, striped=striped
     )
     return render_transfer(packets, meta), meta, data

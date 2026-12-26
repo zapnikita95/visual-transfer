@@ -3,7 +3,7 @@
   const TILE_MAGIC = [0x54, 0x34];
   const HEADER_SIZE = 121, TILE_HEADER_SIZE = 119, TILE_BYTES = 600, TILE_CAP = 481;
   const TILE_COLS = 4, TILE_ROWS = 2, TILE_W = 80, TILE_H = 90;
-  const FLAG_RAW = 2, FLAG_INTERLEAVE = 4;
+  const FLAG_RAW = 2, FLAG_INTERLEAVE = 4, FLAG_PAYLOAD_CRC = 8;
   const PLACES = [3, 5, 6, 7, 9, 10, 11, 12];
   const GEOMETRIES = [
     { profile: 1, cols: 320, rows: 180, cell: 4, canvasW: 1600, canvasH: 900, originX: 160, originY: 90, marker: 28, colors: 2 },
@@ -76,8 +76,14 @@
     state ^= u32(state << 5);
     return u32(state) || 1;
   }
-  function fountainNeighbors(esi, k, session) {
+  function fountainNeighbors(esi, k, session, flags = 0) {
     if (esi < k) return [esi];
+    const stripeCount = Math.ceil(k / 10);
+    if ((flags & 16) && esi - k < stripeCount) {
+      const result = [];
+      for (let i = esi - k; i < k; i += stripeCount) result.push(i);
+      return result;
+    }
     let state = rngNext(rngSeed(session, esi));
     const pick = state % 100;
     let degree;
@@ -147,7 +153,6 @@
     if (bytes[4] !== 1) return null;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const crc = view.getUint32(117);
-    if (crc32(bytes, 0, 117) !== crc) return null;
     const nameLen = bytes[17];
     if (nameLen < 1 || nameLen > 63) return null;
     let name;
@@ -159,6 +164,9 @@
     const symbolSize = view.getUint16(14);
     const profile = bytes[5], flags = bytes[16];
     if (fileSize < 1 || fileSize > 16777216 || !knownSymbolSize(profile, symbolSize, flags) || k !== Math.ceil(fileSize / symbolSize)) return null;
+    if (bytes.length < HEADER_SIZE + symbolSize) return null;
+    const check = flags & FLAG_PAYLOAD_CRC ? crcParts([bytes.subarray(0, 117), bytes.subarray(HEADER_SIZE, HEADER_SIZE + symbolSize)]) : crc32(bytes, 0, 117);
+    if (check !== crc) return null;
     const hash = Array.from(bytes.subarray(22, 54), x => x.toString(16).padStart(2, "0")).join("");
     return {
       profile, session: view.getUint32(6), esi: view.getUint16(10),
@@ -171,13 +179,15 @@
     if (bytes.length < TILE_HEADER_SIZE) return null;
     if (bytes[0] !== TILE_MAGIC[0] || bytes[1] !== TILE_MAGIC[1] || bytes[2] !== 1) return null;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    if (crc32(bytes, 0, 115) !== view.getUint32(115)) return null;
     const tile = bytes[3], nameLen = bytes[15];
     const fileSize = view.getUint32(16);
     const k = view.getUint16(10);
     const symbolSize = view.getUint16(12);
     if (tile > 7 || nameLen < 1 || nameLen > 63 || symbolSize !== TILE_CAP) return null;
     if (fileSize < 1 || fileSize > 16777216 || k !== Math.ceil(fileSize / symbolSize)) return null;
+    if (bytes.length < TILE_HEADER_SIZE + symbolSize) return null;
+    const check = bytes[14] & FLAG_PAYLOAD_CRC ? crcParts([bytes.subarray(0, 115), bytes.subarray(TILE_HEADER_SIZE, TILE_HEADER_SIZE + symbolSize)]) : crc32(bytes, 0, 115);
+    if (check !== view.getUint32(115)) return null;
     let name;
     try { name = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(52, 52 + nameLen)); }
     catch (e) { return null; }
@@ -198,9 +208,9 @@
       this.have = 0;
       this.seen = new Set();
     }
-    add(esi, payload, session) {
+    add(esi, payload, session, flags = 0) {
       if (this.seen.has(esi) && esi < this.k && this.sources[esi]) return false;
-      const neighbors = fountainNeighbors(esi, this.k, session);
+      const neighbors = fountainNeighbors(esi, this.k, session, flags);
       const data = new Uint8Array(this.symbolSize);
       data.set(payload.subarray(0, this.symbolSize));
       const reduced = [];

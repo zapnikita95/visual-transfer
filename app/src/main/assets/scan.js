@@ -34,9 +34,9 @@
     const pct = Math.floor(100 * vd04.decoder.have / vd04.k);
     setBar(pct);
     const elapsed = (Date.now() - startedAt) / 1000;
-    const got = vd04.decoder.have * vd04.symbolSize;
+    const got = Math.min(vd04.fileSize, vd04.decoder.have * vd04.symbolSize);
     const speed = elapsed > 0.4 ? Math.round(got * 8 / elapsed) : 0;
-    return vd04.name + " · " + humanBytes(vd04.fileSize) + "\nСобрано " + vd04.decoder.have + " из " + vd04.k + " частей · " + pct + "%\nПолезная скорость сейчас около " + speed + " бит/с.";
+    return vd04.name + " · " + humanBytes(vd04.fileSize) + "\nСобрано " + vd04.decoder.have + " из " + vd04.k + " частей · " + pct + "%\nТемп сбора около " + speed + " бит/с; проверка файла — после приёма.";
   }
   function resetVd04() { vd04 = null; setBar(0); }
   function hud(force) {
@@ -95,15 +95,17 @@
     if (!vd04) {
       vd04 = {
         session: header.session, k: header.k, symbolSize: header.symbolSize, fileSize: header.fileSize,
-        name: header.name, hash: header.hash,
+        name: header.name, hash: header.hash, striped: (header.flags || 0) & 16,
         decoder: new VTProtocol.FountainDecoder(header.k, header.symbolSize, header.fileSize)
       };
       stats.firstPacketMs = Date.now() - startedAt;
-    } else if (vd04.session !== header.session || vd04.hash !== header.hash) {
+    } else if (vd04.session !== header.session || vd04.hash !== header.hash || vd04.k !== header.k ||
+               vd04.symbolSize !== header.symbolSize || vd04.fileSize !== header.fileSize ||
+               vd04.striped !== ((header.flags || 0) & 16)) {
       return false;
     }
     const before = vd04.decoder.have;
-    const added = vd04.decoder.add(header.esi, header.payload, header.session);
+    const added = vd04.decoder.add(header.esi, header.payload, header.session, header.flags || 0);
     if (!added && vd04.decoder.have === before) stats.duplicates++;
     else stats.accepted++;
     return true;
@@ -287,7 +289,7 @@
         if (!startedAt) startedAt = Date.now();
         const header = {
           session: packet.session, k: packet.k, symbolSize: packet.symbolSize, fileSize: packet.fileSize,
-          name: packet.name, hash: packet.hash, esi: packet.esi,
+          name: packet.name, hash: packet.hash, esi: packet.esi, flags: packet.flags || 0,
           payload: Uint8Array.from(atob(packet.payload), c => c.charCodeAt(0))
         };
         acceptHeader(header);

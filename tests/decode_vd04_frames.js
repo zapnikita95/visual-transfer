@@ -18,7 +18,7 @@ function accept(header) {
   } else if (meta.session !== header.session || meta.hash !== header.hash) {
     return;
   }
-  decoder.add(header.esi, header.payload, header.session);
+  decoder.add(header.esi, header.payload, header.session, header.flags);
   accepted++;
 }
 for (let i = spec.start_at || 0; i < spec.frames.length; i++) {
