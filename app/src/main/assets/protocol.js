@@ -200,6 +200,30 @@
     };
   }
 
+  // GF(256), polynomial 0x11d, compatible with legacy VD03 parity arithmetic.
+  const gfExp = new Uint8Array(510), gfLog = new Uint8Array(256), gfRows = new Map();
+  { let v = 1; for (let i = 0; i < 255; i++) { gfExp[i] = v; gfLog[v] = i; v <<= 1; if (v & 256) v ^= 0x11d; }
+    for (let i = 255; i < 510; i++) gfExp[i] = gfExp[i - 255]; }
+  function gfRow(c) {
+    if (!gfRows.has(c)) { const row = new Uint8Array(256); for (let i = 1; i < 256; i++) row[i] = c ? gfExp[gfLog[c] + gfLog[i]] : 0; gfRows.set(c, row); }
+    return gfRows.get(c);
+  }
+  function gfInverse(c) { if (!c) throw new Error("GF division by zero"); return gfExp[255 - gfLog[c]]; }
+  function gfRepair(esi, k) {
+    const groups = Math.ceil(k / 7), offset = esi - k;
+    if (offset < 0 || offset >= 2 * groups) return null;
+    const group = offset % groups;
+    return {group, parity: Math.floor(offset / groups), start: group * 7, end: Math.min(group * 7 + 7, k)};
+  }
+  function cauchyRepair(esi, k, parityCount = 10) {
+    const groups = Math.ceil(k / 32), offset = esi - k;
+    if (offset < 0 || offset >= parityCount * groups) return null;
+    const group = offset % groups, indices = [];
+    for (let i = group; i < k; i += groups) indices.push(i);
+    return {group, parity: Math.floor(offset / groups), indices};
+  }
+  function cauchyCoefficient(position, parity) { return gfInverse(position ^ (32 + parity)); }
+
   class FountainDecoder {
     constructor(k, symbolSize, fileSize) {
       this.k = k; this.symbolSize = symbolSize; this.fileSize = fileSize;
@@ -207,8 +231,32 @@
       this.pending = new Map();
       this.have = 0;
       this.seen = new Set();
+      this.gfPending = new Map();
+      this.cauchyPending = new Map();
+      this.mode = null;
     }
     add(esi, payload, session, flags = 0) {
+      const mode = flags & 240;
+      if ((mode && (mode & (mode - 1))) || (this.mode !== null && this.mode !== mode)) throw new Error("incompatible fountain mode");
+      this.mode = mode;
+      const repair10 = (mode & 192) ? cauchyRepair(esi, this.k, (mode & 128) ? 12 : 10) : null;
+      if (repair10) {
+        if (!this.cauchyPending.has(repair10.group)) this.cauchyPending.set(repair10.group, new Map());
+        const parities = this.cauchyPending.get(repair10.group);
+        if (parities.has(repair10.parity)) return false;
+        parities.set(repair10.parity, Uint8Array.from(payload));
+        this.recoverCauchy();
+        return true;
+      }
+      const repair = (mode & 32) ? gfRepair(esi, this.k) : null;
+      if (repair) {
+        if (!this.gfPending.has(repair.group)) this.gfPending.set(repair.group, new Map());
+        const parities = this.gfPending.get(repair.group);
+        if (parities.has(repair.parity)) return false;
+        parities.set(repair.parity, Uint8Array.from(payload));
+        this.recoverGf();
+        return true;
+      }
       if (this.seen.has(esi) && esi < this.k && this.sources[esi]) return false;
       const neighbors = fountainNeighbors(esi, this.k, session, flags);
       const data = new Uint8Array(this.symbolSize);
@@ -220,11 +268,89 @@
         else for (let i = 0; i < this.symbolSize; i++) data[i] ^= known[i];
       }
       if (!reduced.length) { this.seen.add(esi); return false; }
-      if (reduced.length === 1) { this.install(reduced[0], data); this.peel(); this.seen.add(esi); return true; }
+      if (reduced.length === 1) { this.install(reduced[0], data); this.peel(); if (mode & 32) this.recoverGf(); if (mode & 192) this.recoverCauchy(); this.seen.add(esi); return true; }
       if (this.pending.has(esi)) return false;
       this.pending.set(esi, { neighbors: reduced, data });
       this.seen.add(esi);
       return true;
+    }
+    recoverCauchy() {
+      const groups = Math.ceil(this.k / 32);
+      while (true) {
+        let changed = false;
+        for (const [group, parities] of this.cauchyPending) {
+          const indices = [], missing = [];
+          for (let i = group; i < this.k; i += groups) { indices.push(i); if (!this.sources[i]) missing.push(i); }
+          const count = missing.length;
+          if (!count) { this.cauchyPending.delete(group); continue; }
+          if (count > parities.size || count > (this.mode === 128 ? 12 : 10)) continue;
+          const positions = new Map(indices.map((index, pos) => [index, pos]));
+          const rows = [];
+          for (const [parity, packet] of [...parities].sort((a,b)=>a[0]-b[0]).slice(0,count)) {
+            const coefficients = Uint8Array.from(missing, i => cauchyCoefficient(positions.get(i), parity));
+            const data = packet.slice();
+            for (const [pos, index] of indices.entries()) {
+              const known = this.sources[index]; if (!known) continue;
+              const row = gfRow(cauchyCoefficient(pos, parity));
+              for (let j = 0; j < this.symbolSize; j++) data[j] ^= row[known[j]];
+            }
+            rows.push({coefficients, data});
+          }
+          for (let col = 0; col < count; col++) {
+            let pivot = col; while (pivot < count && !rows[pivot].coefficients[col]) pivot++;
+            if (pivot === count) throw new Error("singular Cauchy recovery matrix");
+            [rows[col],rows[pivot]] = [rows[pivot],rows[col]];
+            const inv = gfRow(gfInverse(rows[col].coefficients[col]));
+            for (let j = 0; j < count; j++) rows[col].coefficients[j] = inv[rows[col].coefficients[j]];
+            for (let j = 0; j < this.symbolSize; j++) rows[col].data[j] = inv[rows[col].data[j]];
+            for (let r = 0; r < count; r++) {
+              if (r === col || !rows[r].coefficients[col]) continue;
+              const factor = gfRow(rows[r].coefficients[col]);
+              for (let j = 0; j < count; j++) rows[r].coefficients[j] ^= factor[rows[col].coefficients[j]];
+              for (let j = 0; j < this.symbolSize; j++) rows[r].data[j] ^= factor[rows[col].data[j]];
+            }
+          }
+          for (let i = 0; i < count; i++) this.install(missing[i], rows[i].data);
+          this.cauchyPending.delete(group); changed = true;
+        }
+        if (!changed) return;
+        this.peel();
+      }
+    }
+    recoverGf() {
+      while (true) {
+        let changed = false;
+        for (const [group, parities] of this.gfPending) {
+          const start = group * 7, end = Math.min(start + 7, this.k), missing = [];
+          for (let i = start; i < end; i++) if (!this.sources[i]) missing.push(i);
+          if (!missing.length) { this.gfPending.delete(group); continue; }
+          if (missing.length > parities.size || missing.length > 2) continue;
+          const residual = new Map([...parities].map(([kind, bytes]) => [kind, bytes.slice()]));
+          for (let i = start; i < end; i++) {
+            const known = this.sources[i]; if (!known) continue;
+            for (const [kind, buf] of residual) {
+              const row = gfRow(kind === 0 ? 1 : 1 << (i - start));
+              for (let j = 0; j < this.symbolSize; j++) buf[j] ^= row[known[j]];
+            }
+          }
+          if (missing.length === 1) {
+            const index = missing[0], kind = residual.keys().next().value;
+            const inv = gfRow(gfInverse(kind === 0 ? 1 : 1 << (index - start))), src = residual.get(kind), out = new Uint8Array(this.symbolSize);
+            for (let i = 0; i < out.length; i++) out[i] = inv[src[i]];
+            this.install(index, out);
+          } else {
+            if (!residual.has(0) || !residual.has(1)) continue;
+            const [first, second] = missing, a = 1 << (first - start), b = 1 << (second - start);
+            const inv = gfRow(gfInverse(a ^ b)), weighted = gfRow(b), x = new Uint8Array(this.symbolSize), y = new Uint8Array(this.symbolSize);
+            const r0 = residual.get(0), r1 = residual.get(1);
+            for (let i = 0; i < x.length; i++) { x[i] = inv[r1[i] ^ weighted[r0[i]]]; y[i] = r0[i] ^ x[i]; }
+            this.install(first, x); this.install(second, y);
+          }
+          this.gfPending.delete(group); changed = true;
+        }
+        if (!changed) return;
+        this.peel();
+      }
     }
     install(index, data) {
       if (!this.sources[index]) { this.sources[index] = data instanceof Uint8Array ? data : new Uint8Array(data); this.have++; }

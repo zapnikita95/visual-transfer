@@ -16,7 +16,7 @@ def main():
         fixture.write_bytes(data)
         expected = hashlib.sha256(data).hexdigest()
         subprocess.run(
-            [sys.executable, str(ROOT / "sender" / "encoder.py"), str(fixture), str(carrier), "--profile", "vd04", "--striped", "--fps", "4", "--overhead", "0.3"],
+            [sys.executable, str(ROOT / "sender" / "encoder.py"), str(fixture), str(carrier), "--profile", "vd04", "--gf12" if "--gf12" in sys.argv else "--gf10" if "--gf10" in sys.argv else "--gf2" if "--gf2" in sys.argv else "--striped", "--fps", "4", "--overhead", "0.3"],
             check=True,
         )
         raw_path = work / "frames.rgba"

@@ -11,6 +11,9 @@ from protocol import (
     FLAG_INTERLEAVE,
     FLAG_PAYLOAD_CRC,
     FLAG_STRIPED,
+    FLAG_GF2,
+    FLAG_GF10,
+    FLAG_GF12,
     FLAG_RAW,
     FLAG_SYSTEMATIC,
     PROFILE_COLOR4,
@@ -143,7 +146,12 @@ def build_packets(
     interleave: bool = False,
     grid: str = "320x180",
     striped: bool = False,
+    gf2: bool = False,
+    gf10: bool = False,
+    gf12: bool = False,
 ) -> tuple[list, dict]:
+    if sum((striped, gf2, gf10, gf12)) > 1:
+        raise ValueError("striped, gf2, gf10 and gf12 are mutually exclusive")
     if colors not in (2, 4):
         raise ValueError("colors must be 2 or 4")
     if inner not in ("hamming", "none"):
@@ -160,7 +168,7 @@ def build_packets(
     sources = split_symbols(data, symbol_size)
     k = len(sources)
     extra = max(8, int(round(k * overhead)))
-    flags_base = FLAG_PAYLOAD_CRC | (FLAG_RAW if raw else 0) | (FLAG_INTERLEAVE if interleave else 0) | (FLAG_STRIPED if striped else 0)
+    flags_base = FLAG_PAYLOAD_CRC | (FLAG_RAW if raw else 0) | (FLAG_INTERLEAVE if interleave else 0) | (FLAG_STRIPED if striped else 0) | (FLAG_GF2 if gf2 else 0) | (FLAG_GF10 if gf10 else 0) | (FLAG_GF12 if gf12 else 0)
     packets: list = []
     if tiles:
         esi = 0
@@ -222,6 +230,13 @@ def build_packets(
         "inner": inner,
         "interleave": interleave,
         "striped": striped,
+        "gf2": gf2,
+        "gf10": gf10,
+        "gf10_repair_symbols": min(extra, 10 * ((k + 31) // 32)) if gf10 else 0,
+        "gf10_full_repair_symbols": 10 * ((k + 31) // 32) if gf10 else 0,
+        "gf12": gf12,
+        "gf12_repair_symbols": min(extra, 12 * ((k + 31) // 32)) if gf12 else 0,
+        "gf12_full_repair_symbols": 12 * ((k + 31) // 32) if gf12 else 0,
         "grid": grid,
         "tile_grid": [TILE_COLS, TILE_ROWS, TILE_W, TILE_H],
         "name": meta_name.decode("utf-8"),
@@ -230,16 +245,22 @@ def build_packets(
     return packets, meta
 
 
-def render_transfer(packets: list, meta: dict) -> list[Image.Image]:
+def iter_render_transfer(packets: list, meta: dict):
+    """Render one state at a time so long transfers do not retain every image."""
     if meta["tiles"]:
-        frames = [render_tiles(state) for state in packets]
-        # Prepend a bootstrap mono-style? Tiles carry sha/session; filename is injected as first tile overlay via repeating manifest frame.
-        return frames
+        for state in packets:
+            yield render_tiles(state)
+        return
     profile = meta["profile"]
     colors = meta["colors"]
     raw = meta["inner"] == "none"
     interleave = meta["interleave"]
-    return [render_packet(packet, colors=colors, profile=profile, raw=raw, interleave=interleave) for packet in packets]
+    for packet in packets:
+        yield render_packet(packet, colors=colors, profile=profile, raw=raw, interleave=interleave)
+
+
+def render_transfer(packets: list, meta: dict) -> list[Image.Image]:
+    return list(iter_render_transfer(packets, meta))
 
 
 def frames_for_file(
@@ -252,10 +273,13 @@ def frames_for_file(
     interleave: bool = False,
     grid: str = "320x180",
     striped: bool = False,
+    gf2: bool = False,
+    gf10: bool = False,
+    gf12: bool = False,
 ):
     data = open(path, "rb").read()
     name = os.path.basename(path).encode("utf-8")
     packets, meta = build_packets(
-        data, name, overhead=overhead, tiles=tiles, colors=colors, inner=inner, interleave=interleave, grid=grid, striped=striped
+        data, name, overhead=overhead, tiles=tiles, colors=colors, inner=inner, interleave=interleave, grid=grid, striped=striped, gf2=gf2, gf10=gf10, gf12=gf12
     )
     return render_transfer(packets, meta), meta, data

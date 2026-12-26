@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import struct
 import zlib
+from functools import lru_cache
+from visual_parity import mul as gf_mul
 
 MAGIC = b"VD04"
 TILE_MAGIC = b"T4"
@@ -19,6 +21,9 @@ FLAG_RAW = 2
 FLAG_INTERLEAVE = 4
 FLAG_PAYLOAD_CRC = 8
 FLAG_STRIPED = 16
+FLAG_GF2 = 32
+FLAG_GF10 = 64
+FLAG_GF12 = 128
 
 COLS = 320
 ROWS = 180
@@ -349,7 +354,60 @@ def xor_bytes(parts: list[bytes]) -> bytes:
     return bytes(out)
 
 
+@lru_cache(maxsize=256)
+def gf_row(coefficient: int) -> bytes:
+    return bytes(gf_mul(coefficient, value) for value in range(256))
+
+
+@lru_cache(maxsize=255)
+def gf_inv(value: int) -> int:
+    if not value:
+        raise ValueError("zero has no inverse")
+    return next(i for i in range(1, 256) if gf_mul(value, i) == 1)
+
+
+def gf_repair(esi: int, k: int):
+    groups = (k + 6) // 7
+    offset = esi - k
+    if 0 <= offset < 2 * groups:
+        group, parity = offset % groups, offset // groups
+        return group, parity, list(range(group * 7, min(group * 7 + 7, k)))
+    return None
+
+
+def cauchy_repair(esi: int, k: int, parity_count: int = 10):
+    groups = (k + 31) // 32
+    offset = esi - k
+    if 0 <= offset < parity_count * groups:
+        group, parity = offset % groups, offset // groups
+        return group, parity, list(range(group, k, groups))
+    return None
+
+
+def cauchy_coefficient(position: int, parity: int) -> int:
+    # Distinct Cauchy coordinates x=0..31 and y=32..43 over GF(256).
+    return gf_inv(position ^ (32 + parity))
+
+
 def encode_symbol(sources: list[bytes], esi: int, session: int, flags: int = 0) -> bytes:
+    repair10 = cauchy_repair(esi, len(sources), 12 if flags & FLAG_GF12 else 10) if flags & (FLAG_GF10 | FLAG_GF12) else None
+    if repair10:
+        group, parity, indices = repair10
+        result = bytearray(len(sources[0]))
+        for pos, index in enumerate(indices):
+            row = gf_row(cauchy_coefficient(pos, parity))
+            for i, value in enumerate(sources[index]):
+                result[i] ^= row[value]
+        return bytes(result)
+    repair = gf_repair(esi, len(sources)) if flags & FLAG_GF2 else None
+    if repair:
+        group, parity, indices = repair
+        result = bytearray(len(sources[0]))
+        for pos, index in enumerate(indices):
+            row = gf_row(1 if parity == 0 else 1 << pos)
+            for i, value in enumerate(sources[index]):
+                result[i] ^= row[value]
+        return bytes(result)
     neighbors = fountain_neighbors(esi, len(sources), session, flags)
     return xor_bytes([sources[i] for i in neighbors])
 
@@ -362,10 +420,35 @@ class FountainDecoder:
         self.sources: list[bytes | None] = [None] * k
         self.pending: dict[int, tuple[list[int], bytearray]] = {}
         self.have = 0
+        self.gf_pending: dict[int, dict[int, bytes]] = {}
+        self.cauchy_pending: dict[int, dict[int, bytes]] = {}
+        self.mode = None
 
     def add(self, esi: int, payload: bytes, session: int, flags: int = 0) -> bool:
+        mode = flags & (FLAG_STRIPED | FLAG_GF2 | FLAG_GF10 | FLAG_GF12)
+        if (mode and mode & (mode - 1)) or (self.mode is not None and self.mode != mode):
+            raise ValueError("incompatible fountain mode")
+        self.mode = mode
         if len(payload) != self.symbol_size:
             payload = payload[: self.symbol_size].ljust(self.symbol_size, b"\0")
+        repair10 = cauchy_repair(esi, self.k, 12 if mode & FLAG_GF12 else 10) if mode & (FLAG_GF10 | FLAG_GF12) else None
+        if repair10:
+            group, parity, _ = repair10
+            rows = self.cauchy_pending.setdefault(group, {})
+            if parity in rows:
+                return False
+            rows[parity] = bytes(payload)
+            self._recover_cauchy()
+            return True
+        repair = gf_repair(esi, self.k) if mode & FLAG_GF2 else None
+        if repair:
+            group, parity, _ = repair
+            rows = self.gf_pending.setdefault(group, {})
+            if parity in rows:
+                return False
+            rows[parity] = bytes(payload)
+            self._recover_gf()
+            return True
         neighbors = fountain_neighbors(esi, self.k, session, flags)
         data = bytearray(payload)
         reduced: list[int] = []
@@ -381,12 +464,108 @@ class FountainDecoder:
         if len(reduced) == 1:
             self._install(reduced[0], bytes(data))
             self._peel()
+            if mode & FLAG_GF2:
+                self._recover_gf()
+            if mode & (FLAG_GF10 | FLAG_GF12):
+                self._recover_cauchy()
             return True
         key = esi
         if key in self.pending:
             return False
         self.pending[key] = (reduced, data)
         return True
+
+    def _recover_cauchy(self) -> None:
+        groups = (self.k + 31) // 32
+        while True:
+            changed = False
+            for group, parities in list(self.cauchy_pending.items()):
+                indices = list(range(group, self.k, groups))
+                missing = [i for i in indices if self.sources[i] is None]
+                count = len(missing)
+                if not count:
+                    del self.cauchy_pending[group]
+                    continue
+                if count > len(parities) or count > (12 if self.mode == FLAG_GF12 else 10):
+                    continue
+                positions = {index: pos for pos, index in enumerate(indices)}
+                rows = []
+                for parity, packet in sorted(parities.items())[:count]:
+                    coefficients = [cauchy_coefficient(positions[i], parity) for i in missing]
+                    data = bytearray(packet)
+                    for pos, index in enumerate(indices):
+                        known = self.sources[index]
+                        if known is None:
+                            continue
+                        table = gf_row(cauchy_coefficient(pos, parity))
+                        for i, value in enumerate(known):
+                            data[i] ^= table[value]
+                    rows.append([coefficients, data])
+                for col in range(count):
+                    pivot = next((r for r in range(col, count) if rows[r][0][col]), None)
+                    if pivot is None:
+                        raise ValueError("singular Cauchy recovery matrix")
+                    rows[col], rows[pivot] = rows[pivot], rows[col]
+                    coef, data = rows[col]
+                    table = gf_row(gf_inv(coef[col]))
+                    rows[col][0] = [table[v] for v in coef]
+                    rows[col][1] = bytearray(table[v] for v in data)
+                    for r in range(count):
+                        if r == col or not rows[r][0][col]:
+                            continue
+                        factor = gf_row(rows[r][0][col])
+                        rows[r][0] = [a ^ factor[b] for a, b in zip(rows[r][0], rows[col][0])]
+                        rows[r][1] = bytearray(a ^ factor[b] for a, b in zip(rows[r][1], rows[col][1]))
+                for index, (_, data) in zip(missing, rows):
+                    self._install(index, bytes(data))
+                del self.cauchy_pending[group]
+                changed = True
+            if not changed:
+                return
+            self._peel()
+
+    def _recover_gf(self) -> None:
+        while True:
+            changed = False
+            for group, parities in list(self.gf_pending.items()):
+                indices = list(range(group * 7, min(group * 7 + 7, self.k)))
+                missing = [i for i in indices if self.sources[i] is None]
+                if not missing:
+                    del self.gf_pending[group]
+                    continue
+                if len(missing) > len(parities) or len(missing) > 2:
+                    continue
+                residual = {kind: bytearray(value) for kind, value in parities.items()}
+                for pos, index in enumerate(indices):
+                    known = self.sources[index]
+                    if known is None:
+                        continue
+                    for kind, buf in residual.items():
+                        row = gf_row(1 if kind == 0 else 1 << pos)
+                        for offset, value in enumerate(known):
+                            buf[offset] ^= row[value]
+                if len(missing) == 1:
+                    index = missing[0]
+                    kind = next(iter(residual))
+                    coef = 1 if kind == 0 else 1 << (index - group * 7)
+                    inv = gf_row(gf_inv(coef))
+                    self._install(index, bytes(inv[value] for value in residual[kind]))
+                else:
+                    if 0 not in residual or 1 not in residual:
+                        continue
+                    first, second = missing
+                    a = 1 << (first - group * 7)
+                    b = 1 << (second - group * 7)
+                    inv, weighted = gf_row(gf_inv(a ^ b)), gf_row(b)
+                    first_bytes = bytes(inv[v ^ weighted[u]] for u, v in zip(residual[0], residual[1]))
+                    second_bytes = bytes(u ^ v for u, v in zip(residual[0], first_bytes))
+                    self._install(first, first_bytes)
+                    self._install(second, second_bytes)
+                del self.gf_pending[group]
+                changed = True
+            if not changed:
+                return
+            self._peel()
 
     def _install(self, index: int, data: bytes) -> None:
         if self.sources[index] is None:

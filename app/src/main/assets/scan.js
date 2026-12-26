@@ -95,13 +95,13 @@
     if (!vd04) {
       vd04 = {
         session: header.session, k: header.k, symbolSize: header.symbolSize, fileSize: header.fileSize,
-        name: header.name, hash: header.hash, striped: (header.flags || 0) & 16,
+        name: header.name, hash: header.hash, fecMode: (header.flags || 0) & 240,
         decoder: new VTProtocol.FountainDecoder(header.k, header.symbolSize, header.fileSize)
       };
       stats.firstPacketMs = Date.now() - startedAt;
     } else if (vd04.session !== header.session || vd04.hash !== header.hash || vd04.k !== header.k ||
                vd04.symbolSize !== header.symbolSize || vd04.fileSize !== header.fileSize ||
-               vd04.striped !== ((header.flags || 0) & 16)) {
+               vd04.fecMode !== ((header.flags || 0) & 240)) {
       return false;
     }
     const before = vd04.decoder.have;
