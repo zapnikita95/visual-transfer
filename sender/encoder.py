@@ -22,7 +22,7 @@ def write_video(path, frames, fps, size, pix_fmt, out_pix='yuv420p'):
  if code!=0:raise RuntimeError(err.decode(errors='replace'))
 
 def main():
- p=argparse.ArgumentParser(description='Создать видео для автономной оптической передачи файла');p.add_argument('input');p.add_argument('output');p.add_argument('--fps',type=float,default=9.3);p.add_argument('--fec2',action='store_true');p.add_argument('--profile',choices=['vd02','vd03','vd04'],default=None);p.add_argument('--overhead',type=float,default=0.10);p.add_argument('--tiles',action='store_true');p.add_argument('--colors',type=int,choices=[2,4],default=2);p.add_argument('--inner',choices=['hamming','none'],default='hamming');p.add_argument('--interleave',action='store_true');p.add_argument('--grid',choices=['256x144','320x180','384x216','480x270'],default='320x180');p.add_argument('--striped',action='store_true',help='experimental VD04 stripe repair (requires a compatible scanner)');p.add_argument('--gf2',action='store_true',help='experimental VD04 two-parity GF(256) blocks (requires a compatible scanner)');p.add_argument('--gf10',action='store_true',help='experimental VD04 Cauchy GF(256) repair, 32+10 (requires a compatible scanner)');p.add_argument('--gf12',action='store_true',help='experimental VD04 Cauchy GF(256) repair, 32+12 (requires a compatible scanner)');p.add_argument('--pix-fmt',choices=['yuv420p','yuv444p'],default='yuv420p');a=p.parse_args();
+ p=argparse.ArgumentParser(description='Создать видео для автономной оптической передачи файла');p.add_argument('input');p.add_argument('output');p.add_argument('--fps',type=float,default=9.3);p.add_argument('--fec2',action='store_true');p.add_argument('--profile',choices=['vd02','vd03','vd04'],default=None);p.add_argument('--overhead',type=float,default=0.10);p.add_argument('--tiles',action='store_true');p.add_argument('--colors',type=int,choices=[2,4],default=2);p.add_argument('--inner',choices=['hamming','none'],default='hamming');p.add_argument('--interleave',action='store_true');p.add_argument('--grid',choices=['256x144','320x180','384x216','480x270'],default='320x180');p.add_argument('--striped',action='store_true',help='experimental VD04 stripe repair (requires a compatible scanner)');p.add_argument('--gf2',action='store_true',help='experimental VD04 two-parity GF(256) blocks (requires a compatible scanner)');p.add_argument('--gf10',action='store_true',help='experimental VD04 Cauchy GF(256) repair, 32+10 (requires a compatible scanner)');p.add_argument('--gf12',action='store_true',help='experimental VD04 Cauchy GF(256) repair, 32+12 (requires a compatible scanner)');p.add_argument('--spread',action='store_true',help='distribute VD04 source and repair states over time');p.add_argument('--pix-fmt',choices=['yuv420p','yuv444p'],default='yuv420p');a=p.parse_args();
  if not FF:raise RuntimeError('FFmpeg not found on PATH')
  if not (1<=a.fps<=30):raise ValueError('fps must be between 1 and 30')
  data=open(a.input,'rb').read();name=os.path.basename(a.input).encode('utf-8');
@@ -33,12 +33,15 @@ def main():
  if a.gf2 and profile!='vd04':p.error('--gf2 requires --profile vd04')
  if a.gf10 and profile!='vd04':p.error('--gf10 requires --profile vd04')
  if a.gf12 and profile!='vd04':p.error('--gf12 requires --profile vd04')
+ if a.spread and profile!='vd04':p.error('--spread requires --profile vd04')
  if sum((a.gf12,a.gf10,a.gf2,a.striped))>1:p.error('choose only one of --striped, --gf2, --gf10, --gf12')
  start=time.monotonic()
  if profile=='vd04':
-  from vd04 import build_packets, iter_render_transfer
+  from vd04 import build_packets, iter_render_transfer, transmission_order
   from protocol import geometry_for
   packets,meta=build_packets(data,name,overhead=a.overhead,tiles=a.tiles,colors=a.colors,inner=a.inner,interleave=a.interleave,grid=a.grid,striped=a.striped,gf2=a.gf2,gf10=a.gf10,gf12=a.gf12)
+  packets=transmission_order(packets, meta['session'], a.spread)
+  meta['spread']=a.spread
   frames=iter_render_transfer(packets, meta)
   geo=geometry_for(meta['profile'])
   pix='rgb24' if a.colors==4 else 'gray'

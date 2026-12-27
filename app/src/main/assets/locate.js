@@ -83,33 +83,37 @@
       quietAround(rgba, w, h, c) < 0.12
     );
     if (cand.length < 3) return { points: null, candidates: cand };
-    let tl = null, br = null;
+    let tl = null;
     for (const c of cand) {
       const kind = classifyMarker(rgba, w, h, c);
       c.kind = kind;
       if (kind === "tl" && (!tl || c.n > tl.n)) tl = c;
-      else if (kind === "br" && (!br || c.n > br.n)) br = c;
     }
     if (!tl) return { points: null, candidates: cand };
     const rest = cand.filter(c => c !== tl);
     if (rest.length < 2) return { points: null, candidates: cand };
-    const guessedBr = br && br !== tl ? br : rest.reduce((best, c) => {
-      const d = Math.hypot(c.x - tl.x, c.y - tl.y);
-      const bd = Math.hypot(best.x - tl.x, best.y - tl.y);
-      return d > bd ? c : best;
-    }, rest[0]);
-    const others = rest.filter(c => c !== guessedBr);
-    if (others.length < 2) return { points: null, candidates: cand };
+    // A small feature inside the data area can resemble the hollow marker.
+    // Rank all real candidate quadrilaterals instead of trusting that label.
+    const pool = rest.slice(0, 30);
     let best = null, bestScore = 1e18;
-    for (let i = 0; i < others.length; i++) {
-      for (let j = 0; j < others.length; j++) {
+    for (let i = 0; i < pool.length; i++) {
+      for (let j = 0; j < pool.length; j++) {
         if (i === j) continue;
-        const ordered = orderCorners(tl, others[i], guessedBr, others[j]);
-        if (!ordered) continue;
-        const width = Math.hypot(others[i].x - tl.x, others[i].y - tl.y);
-        const height = Math.hypot(others[j].x - tl.x, others[j].y - tl.y);
-        const score = Math.abs(width / height - 1.78) + Math.hypot(others[i].x - guessedBr.x, others[i].y - tl.y) / Math.max(width, 1);
-        if (score < bestScore) { bestScore = score; best = ordered; }
+        const tr = pool[i], bl = pool[j];
+        const ax = tr.x - tl.x, ay = tr.y - tl.y;
+        const bx = bl.x - tl.x, by = bl.y - tl.y;
+        const width = Math.hypot(ax, ay), height = Math.hypot(bx, by);
+        if (width < 40 || height < 24 || width / height < 1.15 || width / height > 2.6) continue;
+        const sine = Math.abs(ax * by - ay * bx) / (width * height);
+        if (sine < 0.45) continue;
+        for (let k = 0; k < pool.length; k++) {
+          if (k === i || k === j) continue;
+          const corner = pool[k];
+          const residual = Math.hypot(corner.x - (tr.x + bl.x - tl.x), corner.y - (tr.y + bl.y - tl.y)) / Math.max(width, height);
+          if (residual > 0.8) continue;
+          const score = 0.5 * Math.abs(width / height - 1.78) + 3 * residual + 0.3 * (1 - sine) - (corner.kind === 'br' ? 0.05 : 0);
+          if (score < bestScore) { bestScore = score; best = orderCorners(tl, tr, corner, bl); }
+        }
       }
     }
     return best ? { points: best, candidates: cand } : { points: null, candidates: cand };

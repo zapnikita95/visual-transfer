@@ -11,7 +11,7 @@
   const hiCtx = hi.getContext("2d", { willReadFrequently: true });
 
   let liveStream = null, liveRun = false, liveBusy = false, lastPresented = -1, startedAt = 0;
-  let vd04 = null, lastHud = 0, cameraInfo = "";
+  let vd04 = null, lastHud = 0, cameraInfo = "", lastOutline = null, lastOutlineAt = 0;
   const stats = {
     frames: 0, located: 0, accepted: 0, duplicates: 0, tiles: 0, firstPacketMs: null,
     locateMs: [], decodeMs: []
@@ -19,6 +19,20 @@
 
   function setStatus(text) { status.textContent = text; }
   function setBar(pct) { bar.style.width = Math.max(0, Math.min(100, pct)) + "%"; }
+  function drawOutline(points, accepted) {
+    const now = Date.now();
+    if (lastOutline && now - lastOutlineAt < 700) {
+      points = points.map((p, i) => ({x: lastOutline[i].x * 0.65 + p.x * 0.35, y: lastOutline[i].y * 0.65 + p.y * 0.35}));
+    }
+    lastOutline = points; lastOutlineAt = now;
+    ctx.save();
+    ctx.strokeStyle = accepted ? "#7dcea0" : "#e0b15a";
+    ctx.lineWidth = Math.max(4, canvas.width / 180);
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    points.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+    ctx.closePath(); ctx.stroke(); ctx.restore();
+  }
   function humanBytes(n) {
     if (n < 1024) return n + " байт";
     if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " КБ";
@@ -126,12 +140,13 @@
 
   function decodeLocated(locateFrame, hiFrame, points) {
     const t0 = performance.now();
-    let decoded = VTProtocol.decodeVd04Frame(locateFrame.data, locateFrame.width, locateFrame.height, points, 2);
-    if ((!decoded || !decoded.ok) && hiFrame) {
+    let decoded = null;
+    if (hiFrame) {
       const scale = hiFrame.width / locateFrame.width;
       const hiPoints = points.map(p => ({ x: p.x * scale, y: p.y * scale }));
       decoded = VTProtocol.decodeVd04Frame(hiFrame.data, hiFrame.width, hiFrame.height, hiPoints, 2);
     }
+    if (!decoded || !decoded.ok) decoded = VTProtocol.decodeVd04Frame(locateFrame.data, locateFrame.width, locateFrame.height, points, 2);
     stats.decodeMs.push(performance.now() - t0);
     if (stats.decodeMs.length > 120) stats.decodeMs.shift();
     return decoded;
@@ -163,13 +178,15 @@
       const decoded = decodeLocated(locateFrame, hiFrame, found.points);
       if (acceptDecoded(decoded)) {
         setStatus("Поймал «" + (vd04 ? vd04.name : decoded.header.name) + "».\n" + progressVd04());
-        ctx.strokeStyle = "#7dcea0"; ctx.lineWidth = 3; ctx.beginPath();
-        found.points.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
-        ctx.closePath(); ctx.stroke();
+        drawOutline(found.points, true);
         if (await maybeFinish()) return;
         hud();
         return;
       }
+      drawOutline(found.points, false);
+      setStatus(vd04 ? "Метки найдены, читаю данные.\n" + progressVd04() : "Метки найдены, читаю данные; принято 0 частей.");
+      hud();
+      return;
     }
     const side = Math.min(locateFrame.width, locateFrame.height);
     const sx = (locateFrame.width - side) / 2, sy = (locateFrame.height - side) / 2;
@@ -242,6 +259,7 @@
     if (liveStream) liveStream.getTracks().forEach(t => t.stop());
     VTLegacy.clearSession();
     resetVd04();
+    lastOutline = null; lastOutlineAt = 0;
     Object.keys(stats).forEach(k => stats[k] = k === "firstPacketMs" ? null : (Array.isArray(stats[k]) ? [] : 0));
     startedAt = Date.now();
     lastPresented = -1;

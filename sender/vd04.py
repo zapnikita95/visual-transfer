@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import random
 
 from PIL import Image, ImageDraw
 
@@ -243,6 +244,15 @@ def build_packets(
         "manifest": manifest.hex() if manifest else None,
     }
     return packets, meta
+
+
+def transmission_order(packets: list, session: int, spread: bool = False) -> list:
+    """Distribute systematic and repair states over time without changing their IDs."""
+    if not spread:
+        return packets
+    ordered = list(packets)
+    random.Random(session).shuffle(ordered)
+    return ordered
 
 
 def iter_render_transfer(packets: list, meta: dict):
