@@ -7,11 +7,9 @@
   const diagBox = document.querySelector("#diagnostics");
   const file = document.querySelector("#file");
   const video = document.querySelector("#vid");
-  const hi = document.createElement("canvas");
-  const hiCtx = hi.getContext("2d", { willReadFrequently: true });
 
   let liveStream = null, liveRun = false, liveBusy = false, lastPresented = -1, startedAt = 0, cameraGeneration = 0, nativeAttempted = false;
-  let vd04 = null, lastHud = 0, cameraInfo = "", lastOutline = null, lastOutlineAt = 0, alignmentHint = null;
+  let track = null, misses = 0, vd04 = null, lastHud = 0, cameraInfo = "", lastOutline = null, lastOutlineAt = 0, alignmentHint = null;
   const stats = {
     frames: 0, located: 0, accepted: 0, headerDetected: 0, duplicates: 0, tiles: 0, firstPacketMs: null,
     locateMs: [], decodeMs: []
@@ -21,7 +19,7 @@
   function setBar(pct) { bar.style.width = Math.max(0, Math.min(100, pct)) + "%"; }
   function drawOutline(points, accepted) {
     const now = Date.now();
-    if (lastOutline && now - lastOutlineAt < 700) {
+    if (lastOutline && now - lastOutlineAt < 140 && points.every((p,i) => Math.hypot(p.x-lastOutline[i].x, p.y-lastOutline[i].y) < 12)) {
       points = points.map((p, i) => ({x: lastOutline[i].x * 0.65 + p.x * 0.35, y: lastOutline[i].y * 0.65 + p.y * 0.35}));
     }
     lastOutline = points; lastOutlineAt = now;
@@ -45,12 +43,14 @@
   }
   function progressVd04() {
     if (!vd04) return "Ищу код на экране.";
-    const pct = Math.floor(100 * vd04.decoder.have / vd04.k);
+    // In global mode every distinct valid equation contributes one symbol.
+    const have = vd04.fecMode === 0xc0 ? vd04.rank : vd04.decoder.have;
+    const pct = Math.min(99, Math.floor(100 * have / vd04.k));
     setBar(pct);
     const elapsed = (Date.now() - startedAt) / 1000;
-    const got = Math.min(vd04.fileSize, vd04.decoder.have * vd04.symbolSize);
+    const got = Math.min(vd04.fileSize, have * vd04.symbolSize);
     const speed = elapsed > 0.4 ? Math.round(got * 8 / elapsed) : 0;
-    return vd04.name + " · " + humanBytes(vd04.fileSize) + "\nСобрано " + vd04.decoder.have + " из " + vd04.k + " частей · " + pct + "%\nТемп сбора около " + speed + " бит/с; проверка файла — после приёма.";
+    return vd04.name + " · " + humanBytes(vd04.fileSize) + "\nСобрано " + have + " из " + vd04.k + " частей · " + pct + "%\nТемп сбора около " + speed + " бит/с; проверка файла — после приёма.";
   }
   function resetVd04() { vd04 = null; setBar(0); }
   function hud(force) {
@@ -97,22 +97,21 @@
     try { renderPreview(out, vd04.name); } catch (e) { console.error(e); }
   }
 
-  function grab(source, maxW) {
+  // Locate and sample the very same exposure, including during fast pans.
+  function grab(source) {
     const w = source.videoWidth, h = source.videoHeight;
     if (!w || !h) return null;
-    const width = Math.min(maxW, w);
-    const height = Math.round(width * h / w);
-    const target = maxW > 960 ? hi : canvas;
-    const tctx = maxW > 960 ? hiCtx : ctx;
-    if (target.width !== width || target.height !== height) { target.width = width; target.height = height; }
-    tctx.drawImage(source, 0, 0, width, height);
-    return { width, height, data: tctx.getImageData(0, 0, width, height).data, scale: width / w };
+    const scale = Math.min(1, 1920 / Math.max(w, h));
+    const width = Math.round(w * scale), height = Math.round(h * scale);
+    if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
+    ctx.drawImage(source, 0, 0, width, height);
+    return { width, height, data: ctx.getImageData(0, 0, width, height).data };
   }
 
   function acceptHeader(header) {
     if (!vd04) {
       vd04 = {
-        session: header.session, k: header.k, symbolSize: header.symbolSize, fileSize: header.fileSize,
+        rank: 0, session: header.session, k: header.k, symbolSize: header.symbolSize, fileSize: header.fileSize,
         name: header.name, hash: header.hash, fecMode: (header.flags || 0) & 240,
         decoder: new VTProtocol.FountainDecoder(header.k, header.symbolSize, header.fileSize)
       };
@@ -125,7 +124,7 @@
     const before = vd04.decoder.have;
     const added = vd04.decoder.add(header.esi, header.payload, header.session, header.flags || 0);
     if (!added && vd04.decoder.have === before) stats.duplicates++;
-    else stats.accepted++;
+    else { stats.accepted++; vd04.rank++; }
     return true;
   }
 
@@ -142,24 +141,19 @@
     return acceptHeader(decoded.header);
   }
 
-  function decodeLocated(locateFrame, hiFrame, points) {
+  function decodeLocated(frame, points) {
     const t0 = performance.now();
-    let decoded = null, sawHeader = false;
-    if (hiFrame) {
-      const scale = hiFrame.width / locateFrame.width;
-      const hiPoints = points.map(p => ({ x: p.x * scale, y: p.y * scale }));
-      const hint = alignmentHint && alignmentHint.width === hiFrame.width && alignmentHint.height === hiFrame.height ? alignmentHint : null;
-      decoded = VTProtocol.decodeVd04Frame(hiFrame.data, hiFrame.width, hiFrame.height, hiPoints, 2, hint);
-      sawHeader = !!(decoded && decoded.headerProbe);
-      if (decoded && decoded.ok && decoded.alignment) alignmentHint = {...decoded.alignment, width:hiFrame.width, height:hiFrame.height};
+    const {width, height, data} = frame;
+    const hint = alignmentHint && alignmentHint.width === width && alignmentHint.height === height ? alignmentHint : null;
+    const decoded = VTProtocol.decodeVd04Frame(data, width, height, points, 2, hint);
+    if (decoded && decoded.ok) {
+      alignmentHint = decoded.alignment ? {...decoded.alignment, width, height, locked:true} : null;
+      misses = 0;
+    } else if (++misses >= 6) {
+      alignmentHint = null;
+      track = null;
+      misses = 0;
     }
-    if (!decoded || !decoded.ok) {
-      const hint = alignmentHint && alignmentHint.width === locateFrame.width && alignmentHint.height === locateFrame.height ? alignmentHint : null;
-      decoded = VTProtocol.decodeVd04Frame(locateFrame.data, locateFrame.width, locateFrame.height, points, 2, hint);
-      sawHeader = sawHeader || !!(decoded && decoded.headerProbe);
-      if (decoded && decoded.ok && decoded.alignment) alignmentHint = {...decoded.alignment, width:locateFrame.width, height:locateFrame.height};
-    }
-    if (decoded && !decoded.ok && sawHeader) decoded.headerProbe = true;
     stats.decodeMs.push(performance.now() - t0);
     if (stats.decodeMs.length > 120) stats.decodeMs.shift();
     return decoded;
@@ -171,6 +165,7 @@
       if (liveStream) liveStream.getTracks().forEach(t => t.stop());
       liveStream = null;
       if (window.AndroidBridge && AndroidBridge.stopNative) AndroidBridge.stopNative();
+      hud(true);
       await finishVd04();
       return true;
     }
@@ -178,19 +173,19 @@
   }
 
   async function processFrame(frameId) {
-    const locateFrame = grab(liveVideo, 960);
+    const locateFrame = grab(liveVideo);
     if (!locateFrame) return;
     stats.frames++;
     const t0 = performance.now();
-    const found = VTLocate.locateVd04(locateFrame.data, locateFrame.width, locateFrame.height);
+    const found = VTLocate.locateVd04(locateFrame.data, locateFrame.width, locateFrame.height, track);
+    track = found.points;
     stats.locateMs.push(performance.now() - t0);
     if (stats.locateMs.length > 120) stats.locateMs.shift();
     if (found.points) {
       stats.located++;
-      const hiFrame = liveVideo.videoWidth > 960 ? grab(liveVideo, Math.min(1600, liveVideo.videoWidth)) : null;
-      const decoded = decodeLocated(locateFrame, hiFrame, found.points);
+      const decoded = decodeLocated(locateFrame, found.points);
       if (acceptDecoded(decoded)) {
-        setStatus("Поймал «" + (vd04 ? vd04.name : decoded.header.name) + "».\n" + progressVd04());
+        setStatus(progressVd04());
         drawOutline(found.points, true);
         if (await maybeFinish()) return;
         hud();
@@ -203,6 +198,7 @@
       hud();
       return;
     }
+    if (vd04) { setStatus(progressVd04()); hud(); return; }
     const side = Math.min(locateFrame.width, locateFrame.height);
     const sx = (locateFrame.width - side) / 2, sy = (locateFrame.height - side) / 2;
     const tmp = document.createElement("canvas");
@@ -230,9 +226,10 @@
 
   function schedule() {
     if (!liveRun) return;
+    const generation = cameraGeneration;
     if (typeof liveVideo.requestVideoFrameCallback === "function") {
       liveVideo.requestVideoFrameCallback(async (now, metadata) => {
-        if (!liveRun) return;
+        if (!liveRun || generation !== cameraGeneration) return;
         const id = Number.isInteger(metadata.presentedFrames) ? metadata.presentedFrames : lastPresented + 1;
         if (id !== lastPresented && !liveBusy) {
           lastPresented = id;
@@ -245,7 +242,8 @@
       });
     } else {
       requestAnimationFrame(async () => {
-        if (!liveRun || liveBusy) { schedule(); return; }
+        if (!liveRun || generation !== cameraGeneration) return;
+        if (liveBusy) { schedule(); return; }
         liveBusy = true;
         try { await processFrame(stats.frames + 1); }
         catch (e) { setStatus("Сбой сканирования: " + e); }
@@ -281,6 +279,7 @@
     if (liveStream) liveStream.getTracks().forEach(t => t.stop());
     VTLegacy.clearSession();
     resetVd04();
+    track = null; misses = 0;
     lastOutline = null; lastOutlineAt = 0; alignmentHint = null;
     Object.keys(stats).forEach(k => stats[k] = k === "firstPacketMs" ? null : (Array.isArray(stats[k]) ? [] : 0));
     startedAt = Date.now();

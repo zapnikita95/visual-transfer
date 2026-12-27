@@ -15,11 +15,10 @@
           n++;
           if (xx < minx) minx = xx; if (xx > maxx) maxx = xx;
           if (yy < miny) miny = yy; if (yy > maxy) maxy = yy;
-          for (const z of [a - 1, a + 1, a - w, a + w]) {
-            if (z >= 0 && z < w * h && !seen[z] && mask[z] && Math.abs((z % w) - xx) + Math.abs(((z / w) | 0) - yy) === 1) {
-              seen[z] = 1; q[tail++] = z;
-            }
-          }
+          if (xx && mask[a-1] && !seen[a-1]) { seen[a-1]=1; q[tail++]=a-1; }
+          if (xx+1<w && mask[a+1] && !seen[a+1]) { seen[a+1]=1; q[tail++]=a+1; }
+          if (yy && mask[a-w] && !seen[a-w]) { seen[a-w]=1; q[tail++]=a-w; }
+          if (yy+1<h && mask[a+w] && !seen[a+w]) { seen[a+w]=1; q[tail++]=a+w; }
         }
         const bw = maxx - minx + 1, bh = maxy - miny + 1;
         if (bw < 5 || bh < 5 || n < 12) continue;
@@ -72,7 +71,57 @@
     return count ? dark / count : 1;
   }
 
-  function locateVd04(rgba, w, h) {
+  // Refine the bounding box using the mass of the outer square. Interior
+  // holes are symmetric. Ignore nearby data cells outside the marker.
+  function refine(rgba, w, h, c) {
+    let sx = 0, sy = 0, weight = 0;
+    for (let y = Math.max(0,c.miny-1); y <= Math.min(h-1,c.maxy+1); y++) {
+      for (let x = Math.max(0,c.minx-1); x <= Math.min(w-1,c.maxx+1); x++) {
+        const v = Math.max(0, 215 - rgba[(y*w+x)*4+1]);
+        sx += v*(x+.5); sy += v*(y+.5); weight += v;
+      }
+    }
+    if (weight && Math.hypot(sx/weight-c.x,sy/weight-c.y) < 1.4) {
+      c.x=sx/weight; c.y=sy/weight;
+    }
+    return {x:c.x,y:c.y};
+  }
+
+  function follow(rgba,w,h,previous) {
+    const length = Math.hypot(previous[1].x-previous[0].x,previous[1].y-previous[0].y);
+    const points = [];
+    for (let i=0;i<4;i++) {
+      const p=previous[i], expected=length*[45,37,37,33][i]/1336;
+      const r=Math.ceil(Math.max(36,expected*2.1));
+      const left=Math.max(0,Math.floor(p.x-r)), top=Math.max(0,Math.floor(p.y-r));
+      const rw=Math.min(w-left,2*r), rh=Math.min(h-top,2*r);
+      if (rw < expected || rh < expected) return null;
+      const mask=new Uint8Array(rw*rh);
+      for(let y=0;y<rh;y++) {
+        let k=((top+y)*w+left)*4+1;
+        for(let x=0;x<rw;x++, k+=4) mask[y*rw+x]=rgba[k]<108 ? 1:0;
+      }
+      let best=null, cost=Infinity;
+      for(const c of components(mask,rw,rh)) {
+        if(c.minx<=0 || c.miny<=0 || c.maxx>=rw-1 || c.maxy>=rh-1 ||
+           c.bw<expected*.6 || c.bh<expected*.6 || c.bw>expected*1.65 || c.bh>expected*1.65 ||
+           c.n<c.bw*c.bh*.3) continue;
+        c.x+=left; c.minx+=left; c.maxx+=left; c.y+=top; c.miny+=top; c.maxy+=top;
+        if(quietAround(rgba,w,h,c)>.14) continue;
+        const score=Math.hypot(c.x-p.x,c.y-p.y)+Math.abs(c.bw-expected)+Math.abs(c.bh-expected);
+        if(score<cost) {cost=score;best=c;}
+      }
+      if(!best) return null;
+      points.push(refine(rgba,w,h,best));
+    }
+    return points;
+  }
+
+  function locateVd04(rgba, w, h, previous) {
+    if (previous && previous.length===4) {
+      const points=follow(rgba,w,h,previous);
+      if(points) return {points,candidates:[],tracked:true};
+    }
     const mask = new Uint8Array(w * h);
     for (let i = 0, p = 0; i < w * h; i++, p += 4) mask[i] = (rgba[p] < 80 && rgba[p + 1] < 80 && rgba[p + 2] < 80) ? 1 : 0;
     const minSide = Math.max(10, Math.round(Math.min(w, h) * 0.018));
@@ -86,6 +135,7 @@
     let tl = null;
     for (const c of cand) {
       const kind = classifyMarker(rgba, w, h, c);
+      refine(rgba,w,h,c);
       c.kind = kind;
       if (kind === "tl" && (!tl || c.n > tl.n)) tl = c;
     }

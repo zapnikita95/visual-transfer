@@ -57,10 +57,10 @@ def main():
     results = {}
     for name, case_frames, width, height, required in (
         ("clean", frames, 1600, 900, True),
-        ("blur", blurred, 1600, 900, False),
-        ("dark", noisy, 1600, 900, False),
-        ("persp", perspective, 1600, 900, False),
-        ("rot90", rotated, 900, 1600, False),
+        ("blur", blurred, 1600, 900, True),
+        ("dark", noisy, 1600, 900, True),
+        ("persp", perspective, 1600, 900, True),
+        ("rot90", rotated, 900, 1600, True),
     ):
         try:
             run_case(name, case_frames, data, width, height, allow_fail=not required)

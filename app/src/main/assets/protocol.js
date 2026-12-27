@@ -4,6 +4,7 @@
   const HEADER_SIZE = 121, TILE_HEADER_SIZE = 119, TILE_BYTES = 600, TILE_CAP = 481;
   const TILE_COLS = 4, TILE_ROWS = 2, TILE_W = 80, TILE_H = 90;
   const FLAG_RAW = 2, FLAG_INTERLEAVE = 4, FLAG_PAYLOAD_CRC = 8;
+  const MODE_GLOBAL = 0xc0;
   const PLACES = [3, 5, 6, 7, 9, 10, 11, 12];
   const GEOMETRIES = [
     { profile: 1, cols: 320, rows: 180, cell: 4, canvasW: 1600, canvasH: 900, originX: 160, originY: 90, marker: 28, colors: 2 },
@@ -127,7 +128,7 @@
     return { out, corrected: 0, uncorrectable: 0 };
   }
   function deinterleaveBits(bits, cols, rows) {
-    const out = new Array(cols * rows);
+    const out = new Uint8Array(cols * rows);
     for (let i = 0; i < cols * rows; i++) {
       const row = (i / cols) | 0, col = i % cols;
       const dest = ((col * 17 + row * 9) % cols) + ((row * 13 + col * 5) % rows) * cols;
@@ -163,6 +164,7 @@
     const k = view.getUint16(12);
     const symbolSize = view.getUint16(14);
     const profile = bytes[5], flags = bytes[16];
+    if ((flags & 240) === MODE_GLOBAL && (k > 128 || view.getUint16(10) >= k + 64 || !(flags & FLAG_PAYLOAD_CRC))) return null;
     if (fileSize < 1 || fileSize > 16777216 || !knownSymbolSize(profile, symbolSize, flags) || k !== Math.ceil(fileSize / symbolSize)) return null;
     if (bytes.length < HEADER_SIZE + symbolSize) return null;
     const check = flags & FLAG_PAYLOAD_CRC ? crcParts([bytes.subarray(0, 117), bytes.subarray(HEADER_SIZE, HEADER_SIZE + symbolSize)]) : crc32(bytes, 0, 117);
@@ -215,14 +217,14 @@
     const group = offset % groups;
     return {group, parity: Math.floor(offset / groups), start: group * 7, end: Math.min(group * 7 + 7, k)};
   }
-  function cauchyRepair(esi, k, parityCount = 10) {
-    const groups = Math.ceil(k / 32), offset = esi - k;
+  function cauchyRepair(esi, k, parityCount = 10, single = false) {
+    const groups = single ? 1 : Math.ceil(k / 32), offset = esi - k;
     if (offset < 0 || offset >= parityCount * groups) return null;
     const group = offset % groups, indices = [];
     for (let i = group; i < k; i += groups) indices.push(i);
     return {group, parity: Math.floor(offset / groups), indices};
   }
-  function cauchyCoefficient(position, parity) { return gfInverse(position ^ (32 + parity)); }
+  function cauchyCoefficient(position, parity, single) { return gfInverse(position ^ ((single ? 128 : 32) + parity)); }
 
   class FountainDecoder {
     constructor(k, symbolSize, fileSize) {
@@ -237,9 +239,11 @@
     }
     add(esi, payload, session, flags = 0) {
       const mode = flags & 240;
-      if ((mode && (mode & (mode - 1))) || (this.mode !== null && this.mode !== mode)) throw new Error("incompatible fountain mode");
+      const single = mode === MODE_GLOBAL;
+      if (single && (this.k > 128 || esi < 0 || esi >= this.k + 64)) throw new Error("global block exceeds 128+64");
+      if ((!single && mode && (mode & (mode - 1))) || (this.mode !== null && this.mode !== mode)) throw new Error("incompatible fountain mode");
       this.mode = mode;
-      const repair10 = (mode & 192) ? cauchyRepair(esi, this.k, (mode & 128) ? 12 : 10) : null;
+      const repair10 = (mode & 192) ? cauchyRepair(esi, this.k, single ? 64 : (mode & 128) ? 12 : 10, single) : null;
       if (repair10) {
         if (!this.cauchyPending.has(repair10.group)) this.cauchyPending.set(repair10.group, new Map());
         const parities = this.cauchyPending.get(repair10.group);
@@ -275,7 +279,8 @@
       return true;
     }
     recoverCauchy() {
-      const groups = Math.ceil(this.k / 32);
+      const single = this.mode === MODE_GLOBAL;
+      const groups = single ? 1 : Math.ceil(this.k / 32);
       while (true) {
         let changed = false;
         for (const [group, parities] of this.cauchyPending) {
@@ -283,15 +288,15 @@
           for (let i = group; i < this.k; i += groups) { indices.push(i); if (!this.sources[i]) missing.push(i); }
           const count = missing.length;
           if (!count) { this.cauchyPending.delete(group); continue; }
-          if (count > parities.size || count > (this.mode === 128 ? 12 : 10)) continue;
+          if (count > parities.size || count > (single ? 64 : this.mode === 128 ? 12 : 10)) continue;
           const positions = new Map(indices.map((index, pos) => [index, pos]));
           const rows = [];
           for (const [parity, packet] of [...parities].sort((a,b)=>a[0]-b[0]).slice(0,count)) {
-            const coefficients = Uint8Array.from(missing, i => cauchyCoefficient(positions.get(i), parity));
+            const coefficients = Uint8Array.from(missing, i => cauchyCoefficient(positions.get(i), parity, single));
             const data = packet.slice();
             for (const [pos, index] of indices.entries()) {
               const known = this.sources[index]; if (!known) continue;
-              const row = gfRow(cauchyCoefficient(pos, parity));
+              const row = gfRow(cauchyCoefficient(pos, parity, single));
               for (let j = 0; j < this.symbolSize; j++) data[j] ^= row[known[j]];
             }
             rows.push({coefficients, data});
@@ -429,14 +434,55 @@
     return [r / n, g / n, b / n];
   }
 
+  // PIL draws inclusive marker rectangles: their centres are half a source
+  // pixel beyond the integer coordinates. Camera pixel centres are i + .5.
+  function monoGrid(rgba, width, height, H, geo) {
+    const luma = new Float32Array(geo.rows*geo.cols);
+    const bits = new Uint8Array(luma.length);
+    let sum=0, n=0;
+    for(let row=0;row<geo.rows;row++) {
+      const y=geo.originY+(row+.5)*geo.cell-.5;
+      const a=H[1]*y+H[2], b=H[4]*y+H[5], c=H[7]*y+1;
+      const ax=H[0]+(H[9]||0)*y, bx=H[3]+(H[10]||0)*y;
+      for(let col=0;col<geo.cols;col++) {
+        const x=geo.originX+(col+.5)*geo.cell-.5;
+        const inv=1/(H[6]*x+c);
+        const u=(ax*x+a)*inv-.5, v=(bx*x+b)*inv-.5;
+        if(u<0 || v<0 || u>=width-1 || v>=height-1) return null;
+        const ix=u|0, iy=v|0, dx=u-ix, dy=v-iy;
+        const j=(iy*width+ix)*4+1, k=j+width*4;
+        const top=rgba[j]+dx*(rgba[j+4]-rgba[j]);
+        const bottom=rgba[k]+dx*(rgba[k+4]-rgba[k]);
+        sum+=luma[n++]=top+dy*(bottom-top);
+      }
+    }
+    const threshold=sum/n;
+    for(let i=0;i<n;i++) bits[i]=luma[i]<threshold ? 1:0;
+    return {bits,H,luma,threshold};
+  }
+
   function sampleGrid(rgba, width, height, imageMarkers, colors, geo) {
     geo = geo || DEFAULT;
     const marks = markersOf(geo);
     const canvasMarkers = [marks.tl, marks.tr, marks.br, marks.bl];
-    const H = solveHomography(canvasMarkers, imageMarkers);
+    let H = solveHomography(canvasMarkers, imageMarkers);
+    // Some resamplers bend straight lines between corners. A bilinear warp
+    // handles these views as a fallback after projective decoding failed.
+    if (geo.bilinear) {
+      const [a,b,c,d] = imageMarkers;
+      const w=marks.tr.x-marks.tl.x, h=marks.bl.y-marks.tl.y;
+      const x=marks.tl.x, y=marks.tl.y;
+      function coefficients(key) {
+        const cross=(a[key]-b[key]+c[key]-d[key])/(w*h);
+        const ax=(b[key]-a[key])/w-cross*y, ay=(d[key]-a[key])/h-cross*x;
+        return [ax,ay,a[key]-ax*x-ay*y-cross*x*y,cross];
+      }
+      const u=coefficients("x"), v=coefficients("y");
+      H=[u[0],u[1],u[2],v[0],v[1],v[2],0,0,1,u[3],v[3]];
+    }
     if (!H) return null;
+    if(colors!==4) return monoGrid(rgba,width,height,H,geo);
     const bits = [];
-    const luminances = new Float32Array(geo.cols * geo.rows);
     const samples = [];
     const canvasSpan = Math.hypot(canvasMarkers[1].x - canvasMarkers[0].x, canvasMarkers[1].y - canvasMarkers[0].y);
     const imageSpan = Math.hypot(imageMarkers[1].x - imageMarkers[0].x, imageMarkers[1].y - imageMarkers[0].y);
@@ -446,21 +492,13 @@
       for (let x = 0; x < geo.cols; x++) {
         const p = applyH(H, geo.originX + (x + 0.5) * geo.cell, geo.originY + (y + 0.5) * geo.cell);
         const rgb = samplePixel(rgba, width, height, p.x, p.y, radius);
-        if (colors === 4) samples.push(rgb);
-        else luminances[y * geo.cols + x] = (rgb[0] + rgb[1] + rgb[2]) / 3;
+        samples.push(rgb);
       }
     }
-    if (colors === 4) {
-      const refs = calibrate(rgba, width, height, H);
-      for (const sample of samples) {
-        const cls = nearestColor(sample, refs);
-        bits.push((cls >> 1) & 1, cls & 1);
-      }
-    } else {
-      let sum = 0;
-      for (let i = 0; i < luminances.length; i++) sum += luminances[i];
-      const threshold = sum / luminances.length;
-      for (let i = 0; i < luminances.length; i++) bits.push(luminances[i] < threshold ? 1 : 0);
+    const refs = calibrate(rgba, width, height, H);
+    for (const sample of samples) {
+      const cls = nearestColor(sample, refs);
+      bits.push((cls >> 1) & 1, cls & 1);
     }
     return { bits, H };
   }
@@ -510,17 +548,32 @@
   function tryDecode(rgba, width, height, imageMarkers, geo, colors) {
     const sampled = sampleGrid(rgba, width, height, imageMarkers, colors, geo);
     if (!sampled) return null;
-    const attempts = [sampled.bits, deinterleaveBits(sampled.bits, geo.cols, geo.rows)];
+    const attempts = [sampled.bits];
     let last = { corrected: 0, uncorrectable: 0 }, headerProbe = false;
     function looksLikeHeader(bytes) {
       return bytes.length >= 6 && MAGIC.every((v, i) => bytes[i] === v) && bytes[4] === 1 && bytes[5] === geo.profile;
     }
-    for (const bits of attempts) {
+    for (let pass=0; pass<2; pass++) {
+      const bits = pass ? deinterleaveBits(sampled.bits, geo.cols, geo.rows) : attempts[0];
       const hamming = decodeHammingBits(bits);
       last = hamming;
       headerProbe = headerProbe || looksLikeHeader(hamming.out);
       let header = parseHeader(hamming.out);
       if (header) return { ok: true, header, corrected: hamming.corrected, uncorrectable: hamming.uncorrectable, tiles: null };
+      if (!pass && sampled.luma && looksLikeHeader(hamming.out)) {
+        // Undo a little optical blur using the four adjacent cells.
+        const {luma, threshold}=sampled, stride=geo.cols;
+        const sharpened=bits.slice();
+        for(let i=0;i<bits.length;i++) {
+          const c=luma[i];
+          const avg=((i%stride?luma[i-1]:c)+((i+1)%stride?luma[i+1]:c)+
+            (i>=stride?luma[i-stride]:c)+(i+stride<bits.length?luma[i+stride]:c))*.25;
+          sharpened[i]=c+.45*(c-avg)<threshold?1:0;
+        }
+        const fixed=decodeHammingBits(sharpened);
+        header=parseHeader(fixed.out);
+        if(header) return {ok:true,header,corrected:fixed.corrected,uncorrectable:fixed.uncorrectable,tiles:null};
+      }
       const raw = decodeRawBits(bits);
       headerProbe = headerProbe || looksLikeHeader(raw.out);
       header = parseHeader(raw.out);
@@ -534,20 +587,23 @@
     function shifted(dx, dy) { return imageMarkers.map(p => ({x:p.x + dx, y:p.y + dy})); }
     function attempt(geo, dx, dy) {
       const decoded = tryDecode(rgba, width, height, dx || dy ? shifted(dx, dy) : imageMarkers, geo, geo.colors);
-      if (decoded && decoded.ok) decoded.alignment = {profile:geo.profile, dx, dy};
+      if (decoded && decoded.ok) decoded.alignment = {profile:geo.profile, dx, dy, bilinear:!!geo.bilinear};
       return decoded;
     }
     if (hint) {
       const geo = GEOMETRIES.find(g => g.profile === hint.profile);
       if (geo) {
-        const decoded = attempt(geo, hint.dx || 0, hint.dy || 0);
+        const decoded = attempt(hint.bilinear ? {...geo,bilinear:true} : geo, hint.dx || 0, hint.dy || 0);
         if (decoded && decoded.ok) return decoded;
         sawHeader = sawHeader || !!(decoded && decoded.headerProbe);
+        // During a transfer a torn exposure is cheaper to discard than to
+        // decode again under every incompatible profile. scan.js unlocks on misses.
+        if (hint.locked) return {ok:false, headerProbe:sawHeader};
       }
     }
     const order = [];
     if (colors === 4) order.push(GEOMETRIES[1]);
-    order.push(DEFAULT);
+    order.push(GEOMETRIES[2], DEFAULT);
     for (const geo of GEOMETRIES) if (!order.includes(geo)) order.push(geo);
     for (const geo of order) {
       const decoded = attempt(geo, 0, 0);
@@ -561,6 +617,10 @@
           if (retried && retried.ok) return retried;
         }
       }
+    }
+    for (const geo of [GEOMETRIES[2], DEFAULT]) {
+      const retry = attempt({...geo, bilinear:true}, 0, 0);
+      if (retry && retry.ok) return retry;
     }
     const tiles = decodeTiles(rgba, width, height, imageMarkers);
     if (tiles.length) return { ok: true, header: tiles[0], tiles, corrected: 0, uncorrectable: 0 };

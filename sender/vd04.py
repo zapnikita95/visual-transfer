@@ -15,6 +15,7 @@ from protocol import (
     FLAG_GF2,
     FLAG_GF10,
     FLAG_GF12,
+    MODE_GLOBAL,
     FLAG_RAW,
     FLAG_SYSTEMATIC,
     PROFILE_COLOR4,
@@ -150,9 +151,10 @@ def build_packets(
     gf2: bool = False,
     gf10: bool = False,
     gf12: bool = False,
+    gf_global: bool = False,
 ) -> tuple[list, dict]:
-    if sum((striped, gf2, gf10, gf12)) > 1:
-        raise ValueError("striped, gf2, gf10 and gf12 are mutually exclusive")
+    if sum((striped, gf2, gf10, gf12, gf_global)) > 1:
+        raise ValueError("striped, gf2, gf10, gf12 and gf_global are mutually exclusive")
     if colors not in (2, 4):
         raise ValueError("colors must be 2 or 4")
     if inner not in ("hamming", "none"):
@@ -169,7 +171,9 @@ def build_packets(
     sources = split_symbols(data, symbol_size)
     k = len(sources)
     extra = max(8, int(round(k * overhead)))
-    flags_base = FLAG_PAYLOAD_CRC | (FLAG_RAW if raw else 0) | (FLAG_INTERLEAVE if interleave else 0) | (FLAG_STRIPED if striped else 0) | (FLAG_GF2 if gf2 else 0) | (FLAG_GF10 if gf10 else 0) | (FLAG_GF12 if gf12 else 0)
+    if gf_global and (tiles or not 1 <= k <= 128 or extra > 64):
+        raise ValueError("global mode requires untiled frames, 1..128 source and up to 64 repair symbols")
+    flags_base = (MODE_GLOBAL if gf_global else 0) | FLAG_PAYLOAD_CRC | (FLAG_RAW if raw else 0) | (FLAG_INTERLEAVE if interleave else 0) | (FLAG_STRIPED if striped else 0) | (FLAG_GF2 if gf2 else 0) | (FLAG_GF10 if gf10 else 0) | (FLAG_GF12 if gf12 else 0)
     packets: list = []
     if tiles:
         esi = 0
@@ -235,6 +239,7 @@ def build_packets(
         "gf10": gf10,
         "gf10_repair_symbols": min(extra, 10 * ((k + 31) // 32)) if gf10 else 0,
         "gf10_full_repair_symbols": 10 * ((k + 31) // 32) if gf10 else 0,
+        "gf_global": gf_global,
         "gf12": gf12,
         "gf12_repair_symbols": min(extra, 12 * ((k + 31) // 32)) if gf12 else 0,
         "gf12_full_repair_symbols": 12 * ((k + 31) // 32) if gf12 else 0,
@@ -286,10 +291,11 @@ def frames_for_file(
     gf2: bool = False,
     gf10: bool = False,
     gf12: bool = False,
+    gf_global: bool = False,
 ):
     data = open(path, "rb").read()
     name = os.path.basename(path).encode("utf-8")
     packets, meta = build_packets(
-        data, name, overhead=overhead, tiles=tiles, colors=colors, inner=inner, interleave=interleave, grid=grid, striped=striped, gf2=gf2, gf10=gf10, gf12=gf12
+        data, name, overhead=overhead, tiles=tiles, colors=colors, inner=inner, interleave=interleave, grid=grid, striped=striped, gf2=gf2, gf10=gf10, gf12=gf12, gf_global=gf_global
     )
     return render_transfer(packets, meta), meta, data

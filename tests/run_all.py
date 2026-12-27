@@ -11,6 +11,7 @@ TESTS = [
     "tests/test_vd04_gf2.py",
     "tests/test_vd04_gf10.py",
     "tests/test_vd04_gf12.py",
+    "tests/test_vd04_global.py",
     "tests/test_vd04_bridge_modes.py",
     "tests/test_vd04_stream.py",
     "tests/test_vd04_schedule.py",

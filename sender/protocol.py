@@ -24,6 +24,7 @@ FLAG_STRIPED = 16
 FLAG_GF2 = 32
 FLAG_GF10 = 64
 FLAG_GF12 = 128
+MODE_GLOBAL = 0xC0  # Dedicated FEC mode, mutually exclusive with older modes.
 
 COLS = 320
 ROWS = 180
@@ -375,8 +376,8 @@ def gf_repair(esi: int, k: int):
     return None
 
 
-def cauchy_repair(esi: int, k: int, parity_count: int = 10):
-    groups = (k + 31) // 32
+def cauchy_repair(esi: int, k: int, parity_count: int = 10, *, single=False):
+    groups = 1 if single else (k + 31) // 32
     offset = esi - k
     if 0 <= offset < parity_count * groups:
         group, parity = offset % groups, offset // groups
@@ -384,18 +385,29 @@ def cauchy_repair(esi: int, k: int, parity_count: int = 10):
     return None
 
 
-def cauchy_coefficient(position: int, parity: int) -> int:
-    # Distinct Cauchy coordinates x=0..31 and y=32..43 over GF(256).
-    return gf_inv(position ^ (32 + parity))
+def cauchy_coefficient(position: int, parity: int, single=False) -> int:
+    # Disjoint Cauchy coordinates. Older modes keep the original byte layout.
+    return gf_inv(position ^ ((128 if single else 32) + parity))
+
+
+def repair_for_mode(esi: int, k: int, mode: int):
+    if mode == MODE_GLOBAL:
+        if not (1 <= k <= 128 and 0 <= esi < k + 64):
+            raise ValueError("global block exceeds 128+64")
+        return cauchy_repair(esi, k, 64, single=True)
+    if mode & (FLAG_GF10 | FLAG_GF12):
+        return cauchy_repair(esi, k, 12 if mode & FLAG_GF12 else 10)
+    return None
 
 
 def encode_symbol(sources: list[bytes], esi: int, session: int, flags: int = 0) -> bytes:
-    repair10 = cauchy_repair(esi, len(sources), 12 if flags & FLAG_GF12 else 10) if flags & (FLAG_GF10 | FLAG_GF12) else None
+    mode = flags & 0xF0
+    repair10 = repair_for_mode(esi, len(sources), mode)
     if repair10:
         group, parity, indices = repair10
         result = bytearray(len(sources[0]))
         for pos, index in enumerate(indices):
-            row = gf_row(cauchy_coefficient(pos, parity))
+            row = gf_row(cauchy_coefficient(pos, parity, mode == MODE_GLOBAL))
             for i, value in enumerate(sources[index]):
                 result[i] ^= row[value]
         return bytes(result)
@@ -426,12 +438,12 @@ class FountainDecoder:
 
     def add(self, esi: int, payload: bytes, session: int, flags: int = 0) -> bool:
         mode = flags & (FLAG_STRIPED | FLAG_GF2 | FLAG_GF10 | FLAG_GF12)
-        if (mode and mode & (mode - 1)) or (self.mode is not None and self.mode != mode):
+        if (mode != MODE_GLOBAL and mode and mode & (mode - 1)) or (self.mode is not None and self.mode != mode):
             raise ValueError("incompatible fountain mode")
         self.mode = mode
         if len(payload) != self.symbol_size:
             payload = payload[: self.symbol_size].ljust(self.symbol_size, b"\0")
-        repair10 = cauchy_repair(esi, self.k, 12 if mode & FLAG_GF12 else 10) if mode & (FLAG_GF10 | FLAG_GF12) else None
+        repair10 = repair_for_mode(esi, self.k, mode)
         if repair10:
             group, parity, _ = repair10
             rows = self.cauchy_pending.setdefault(group, {})
@@ -476,7 +488,8 @@ class FountainDecoder:
         return True
 
     def _recover_cauchy(self) -> None:
-        groups = (self.k + 31) // 32
+        single = self.mode == MODE_GLOBAL
+        groups = 1 if single else (self.k + 31) // 32
         while True:
             changed = False
             for group, parities in list(self.cauchy_pending.items()):
@@ -486,18 +499,18 @@ class FountainDecoder:
                 if not count:
                     del self.cauchy_pending[group]
                     continue
-                if count > len(parities) or count > (12 if self.mode == FLAG_GF12 else 10):
+                if count > len(parities) or count > (64 if single else 12 if self.mode == FLAG_GF12 else 10):
                     continue
                 positions = {index: pos for pos, index in enumerate(indices)}
                 rows = []
                 for parity, packet in sorted(parities.items())[:count]:
-                    coefficients = [cauchy_coefficient(positions[i], parity) for i in missing]
+                    coefficients = [cauchy_coefficient(positions[i], parity, single) for i in missing]
                     data = bytearray(packet)
                     for pos, index in enumerate(indices):
                         known = self.sources[index]
                         if known is None:
                             continue
-                        table = gf_row(cauchy_coefficient(pos, parity))
+                        table = gf_row(cauchy_coefficient(pos, parity, single))
                         for i, value in enumerate(known):
                             data[i] ^= table[value]
                     rows.append([coefficients, data])

@@ -20,6 +20,8 @@ function element(id) {
 }
 let decodeOk = false;
 const widths = [];
+let captures=0;
+drawing.drawImage=()=>{ captures++; };
 const hints = [];
 const points = [{x:10,y:10}, {x:900,y:10}, {x:900,y:500}, {x:10,y:500}];
 class Decoder {
@@ -50,6 +52,7 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/src/main/assets/sca
   assert.equal(draw.at(-1), '#e0b15a', 'unread markers should show an amber outline');
   assert.match(element('#status').textContent, /Метки найдены/);
   assert.match(element('#status').textContent, /Принято частей: 0/);
+  assert.equal(captures,1,'locator and payload must share a single exposure');
   assert.equal(widths[0], 1080, 'full camera resolution should be decoded first');
   assert(diagnosticEvents.some(event => event[0] === 'scan' && event[1] === 1 && event[2] === 1 && event[4] === 0), 'diagnostics should record detection without a valid packet');
   decodeOk = true;
@@ -60,6 +63,11 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/src/main/assets/sca
   await callbacks.shift()(0, {presentedFrames:3});
   assert.equal(hints.at(-1).profile, 4, 'validated alignment should be reused for the next frame');
   assert.equal(hints.at(-1).dx, -.5);
+  assert.equal(hints.at(-1).locked, true);
+  decodeOk=false;
+  for(let id=4;id<=10;id++) await callbacks.shift()(0,{presentedFrames:id});
+  assert.equal(hints.at(-1),null,'unlock after six failed exposures');
+  assert.equal(captures,10);
   await element('#nativeStart').onclick();
   await element('#liveStart').onclick();
   assert.deepEqual(cameraEvents, ['web-open', 'web-stop', 'native-open', 'native-stop', 'web-open']);
