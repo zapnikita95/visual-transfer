@@ -10,10 +10,10 @@
   const hi = document.createElement("canvas");
   const hiCtx = hi.getContext("2d", { willReadFrequently: true });
 
-  let liveStream = null, liveRun = false, liveBusy = false, lastPresented = -1, startedAt = 0;
-  let vd04 = null, lastHud = 0, cameraInfo = "", lastOutline = null, lastOutlineAt = 0;
+  let liveStream = null, liveRun = false, liveBusy = false, lastPresented = -1, startedAt = 0, cameraGeneration = 0, nativeAttempted = false;
+  let vd04 = null, lastHud = 0, cameraInfo = "", lastOutline = null, lastOutlineAt = 0, alignmentHint = null;
   const stats = {
-    frames: 0, located: 0, accepted: 0, duplicates: 0, tiles: 0, firstPacketMs: null,
+    frames: 0, located: 0, accepted: 0, headerDetected: 0, duplicates: 0, tiles: 0, firstPacketMs: null,
     locateMs: [], decodeMs: []
   };
 
@@ -59,11 +59,15 @@
     lastHud = now;
     diagBox.textContent =
       "Кадры: " + stats.frames + "; найдено: " + stats.located + "; принято: " + stats.accepted +
+      "; признаки заголовка без принятия: " + stats.headerDetected +
       "; плитки: " + stats.tiles + "; повторы: " + stats.duplicates +
       (stats.firstPacketMs != null ? "; первый пакет: " + stats.firstPacketMs + " мс" : "") +
       "\nПоиск p50/p95: " + percentile(stats.locateMs, 0.5).toFixed(1) + "/" + percentile(stats.locateMs, 0.95).toFixed(1) +
       " мс; decode p50/p95: " + percentile(stats.decodeMs, 0.5).toFixed(1) + "/" + percentile(stats.decodeMs, 0.95).toFixed(1) + " мс" +
       (cameraInfo ? "\n" + cameraInfo : "");
+    if (window.AndroidBridge && AndroidBridge.diagnostic) {
+      AndroidBridge.diagnostic("scan", stats.frames, stats.located, stats.headerDetected, stats.accepted);
+    }
   }
 
   async function finishVd04() {
@@ -140,13 +144,22 @@
 
   function decodeLocated(locateFrame, hiFrame, points) {
     const t0 = performance.now();
-    let decoded = null;
+    let decoded = null, sawHeader = false;
     if (hiFrame) {
       const scale = hiFrame.width / locateFrame.width;
       const hiPoints = points.map(p => ({ x: p.x * scale, y: p.y * scale }));
-      decoded = VTProtocol.decodeVd04Frame(hiFrame.data, hiFrame.width, hiFrame.height, hiPoints, 2);
+      const hint = alignmentHint && alignmentHint.width === hiFrame.width && alignmentHint.height === hiFrame.height ? alignmentHint : null;
+      decoded = VTProtocol.decodeVd04Frame(hiFrame.data, hiFrame.width, hiFrame.height, hiPoints, 2, hint);
+      sawHeader = !!(decoded && decoded.headerProbe);
+      if (decoded && decoded.ok && decoded.alignment) alignmentHint = {...decoded.alignment, width:hiFrame.width, height:hiFrame.height};
     }
-    if (!decoded || !decoded.ok) decoded = VTProtocol.decodeVd04Frame(locateFrame.data, locateFrame.width, locateFrame.height, points, 2);
+    if (!decoded || !decoded.ok) {
+      const hint = alignmentHint && alignmentHint.width === locateFrame.width && alignmentHint.height === locateFrame.height ? alignmentHint : null;
+      decoded = VTProtocol.decodeVd04Frame(locateFrame.data, locateFrame.width, locateFrame.height, points, 2, hint);
+      sawHeader = sawHeader || !!(decoded && decoded.headerProbe);
+      if (decoded && decoded.ok && decoded.alignment) alignmentHint = {...decoded.alignment, width:locateFrame.width, height:locateFrame.height};
+    }
+    if (decoded && !decoded.ok && sawHeader) decoded.headerProbe = true;
     stats.decodeMs.push(performance.now() - t0);
     if (stats.decodeMs.length > 120) stats.decodeMs.shift();
     return decoded;
@@ -184,7 +197,9 @@
         return;
       }
       drawOutline(found.points, false);
-      setStatus(vd04 ? "Метки найдены, читаю данные.\n" + progressVd04() : "Метки найдены, читаю данные; принято 0 частей.");
+      if (decoded && decoded.headerProbe) stats.headerDetected++;
+      const state = decoded && decoded.headerProbe ? "Данные видны, но проверка блока не прошла" : "Метки найдены, но данные пока не читаются";
+      setStatus(vd04 ? state + ".\n" + progressVd04() : state + " — попробуйте увеличить код на экране.\nПринято частей: 0.");
       hud();
       return;
     }
@@ -256,46 +271,68 @@
   }
 
   async function startWebCamera() {
+    const generation = cameraGeneration;
+    if (nativeAttempted && window.AndroidBridge && AndroidBridge.stopNative) {
+      AndroidBridge.stopNative();
+      nativeAttempted = false;
+      await new Promise(resolve => setTimeout(resolve, 350));
+      if (generation !== cameraGeneration) return;
+    }
     if (liveStream) liveStream.getTracks().forEach(t => t.stop());
     VTLegacy.clearSession();
     resetVd04();
-    lastOutline = null; lastOutlineAt = 0;
+    lastOutline = null; lastOutlineAt = 0; alignmentHint = null;
     Object.keys(stats).forEach(k => stats[k] = k === "firstPacketMs" ? null : (Array.isArray(stats[k]) ? [] : 0));
     startedAt = Date.now();
     lastPresented = -1;
-    liveStream = await navigator.mediaDevices.getUserMedia({
+    const stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
       audio: false
     });
+    if (generation !== cameraGeneration) { stream.getTracks().forEach(t => t.stop()); return; }
+    liveStream = stream;
     await tuneCamera(liveStream);
+    if (generation !== cameraGeneration) return;
     liveVideo.srcObject = liveStream;
     await liveVideo.play();
+    if (generation !== cameraGeneration) return;
     liveRun = true;
     setStatus("Камера смотрит. Наведите её на код — можно начинать с любого места ролика.");
     schedule();
   }
 
   document.querySelector("#liveStart").onclick = async () => {
+    cameraGeneration++;
     try { await startWebCamera(); }
     catch (e) { setStatus("Не удалось включить камеру: " + e); }
   };
   document.querySelector("#liveStop").onclick = () => {
+    cameraGeneration++;
     liveRun = false;
     if (liveStream) liveStream.getTracks().forEach(t => t.stop());
     liveStream = null;
     if (window.AndroidBridge && AndroidBridge.stopNative) AndroidBridge.stopNative();
+    nativeAttempted = false;
     setStatus("Камера остановлена. " + (vd04 ? progressVd04() : ""));
   };
   const nativeBtn = document.querySelector("#nativeStart");
   if (nativeBtn) nativeBtn.onclick = async () => {
     try {
       if (!window.AndroidBridge || !AndroidBridge.startNative) throw new Error("Нативный тракт доступен только в Android-приложении");
+      const generation = ++cameraGeneration;
       liveRun = false;
+      const hadLiveStream = !!liveStream;
       if (liveStream) liveStream.getTracks().forEach(t => t.stop());
       liveStream = null;
       VTLegacy.clearSession();
       resetVd04();
       startedAt = Date.now();
+      if (hadLiveStream) {
+        setStatus("Переключаю камеру.");
+        await new Promise(resolve => setTimeout(resolve, 350));
+        if (generation !== cameraGeneration) return;
+      }
+      nativeAttempted = true;
       AndroidBridge.startNative();
       setStatus("Нативная камера читает яркостную плоскость. Наведите телефон на код.");
     } catch (e) { setStatus(String(e)); }

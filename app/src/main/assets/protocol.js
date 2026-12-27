@@ -511,31 +511,60 @@
     const sampled = sampleGrid(rgba, width, height, imageMarkers, colors, geo);
     if (!sampled) return null;
     const attempts = [sampled.bits, deinterleaveBits(sampled.bits, geo.cols, geo.rows)];
-    let last = { corrected: 0, uncorrectable: 0 };
+    let last = { corrected: 0, uncorrectable: 0 }, headerProbe = false;
+    function looksLikeHeader(bytes) {
+      return bytes.length >= 6 && MAGIC.every((v, i) => bytes[i] === v) && bytes[4] === 1 && bytes[5] === geo.profile;
+    }
     for (const bits of attempts) {
       const hamming = decodeHammingBits(bits);
       last = hamming;
+      headerProbe = headerProbe || looksLikeHeader(hamming.out);
       let header = parseHeader(hamming.out);
       if (header) return { ok: true, header, corrected: hamming.corrected, uncorrectable: hamming.uncorrectable, tiles: null };
       const raw = decodeRawBits(bits);
+      headerProbe = headerProbe || looksLikeHeader(raw.out);
       header = parseHeader(raw.out);
       if (header) return { ok: true, header, corrected: 0, uncorrectable: 0, tiles: null };
     }
-    return { ok: false, corrected: last.corrected, uncorrectable: last.uncorrectable };
+    return { ok: false, corrected: last.corrected, uncorrectable: last.uncorrectable, headerProbe };
   }
 
-  function decodeVd04Frame(rgba, width, height, imageMarkers, colors) {
+  function decodeVd04Frame(rgba, width, height, imageMarkers, colors, hint) {
+    let sawHeader = false;
+    function shifted(dx, dy) { return imageMarkers.map(p => ({x:p.x + dx, y:p.y + dy})); }
+    function attempt(geo, dx, dy) {
+      const decoded = tryDecode(rgba, width, height, dx || dy ? shifted(dx, dy) : imageMarkers, geo, geo.colors);
+      if (decoded && decoded.ok) decoded.alignment = {profile:geo.profile, dx, dy};
+      return decoded;
+    }
+    if (hint) {
+      const geo = GEOMETRIES.find(g => g.profile === hint.profile);
+      if (geo) {
+        const decoded = attempt(geo, hint.dx || 0, hint.dy || 0);
+        if (decoded && decoded.ok) return decoded;
+        sawHeader = sawHeader || !!(decoded && decoded.headerProbe);
+      }
+    }
     const order = [];
     if (colors === 4) order.push(GEOMETRIES[1]);
     order.push(DEFAULT);
     for (const geo of GEOMETRIES) if (!order.includes(geo)) order.push(geo);
     for (const geo of order) {
-      const decoded = tryDecode(rgba, width, height, imageMarkers, geo, geo.colors);
+      const decoded = attempt(geo, 0, 0);
       if (decoded && decoded.ok) return decoded;
+      sawHeader = sawHeader || !!(decoded && decoded.headerProbe);
+      // A recognisable header identifies the profile, but never validates the payload.
+      // Retry nearby pixel phases only for that profile; CRC remains mandatory.
+      if (decoded && decoded.headerProbe) {
+        for (const [dx, dy] of [[-0.5,0], [0.5,0], [0,-0.5], [0,0.5]]) {
+          const retried = attempt(geo, dx, dy);
+          if (retried && retried.ok) return retried;
+        }
+      }
     }
     const tiles = decodeTiles(rgba, width, height, imageMarkers);
     if (tiles.length) return { ok: true, header: tiles[0], tiles, corrected: 0, uncorrectable: 0 };
-    return { ok: false, corrected: 0, uncorrectable: 0 };
+    return { ok: false, corrected: 0, uncorrectable: 0, headerProbe: sawHeader };
   }
 
   root.VTProtocol = {

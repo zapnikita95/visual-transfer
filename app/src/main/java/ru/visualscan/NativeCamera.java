@@ -85,6 +85,7 @@ final class NativeCamera {
             }
             if (chosen == null) {
                 reportStatus("Нативная камера не нашла заднюю камеру.");
+                stop();
                 return;
             }
             final Size chosenSize = size;
@@ -94,10 +95,12 @@ final class NativeCamera {
             reportCamera("Нативная камера: " + chosenSize.getWidth() + "×" + chosenSize.getHeight() + (chosenFps != null ? " · AE " + chosenFps : ""));
             manager.openCamera(chosen, new CameraDevice.StateCallback() {
                 @Override public void onOpened(CameraDevice device) {
+                    if (!running) { device.close(); return; }
                     camera = device;
                     try {
                         device.createCaptureSession(Collections.singletonList(reader.getSurface()), new CameraCaptureSession.StateCallback() {
                             @Override public void onConfigured(CameraCaptureSession s) {
+                                if (!running) { s.close(); return; }
                                 session = s;
                                 try {
                                     CaptureRequest.Builder b = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
@@ -113,17 +116,20 @@ final class NativeCamera {
                             }
                             @Override public void onConfigureFailed(CameraCaptureSession s) {
                                 reportStatus("Нативная сессия камеры не собралась.");
+                                s.close();
+                                stop();
                             }
                         }, handler);
                     } catch (CameraAccessException e) {
                         reportStatus("Нативная камера недоступна.");
                     }
                 }
-                @Override public void onDisconnected(CameraDevice device) { device.close(); }
-                @Override public void onError(CameraDevice device, int error) { device.close(); reportStatus("Ошибка нативной камеры: " + error); }
+                @Override public void onDisconnected(CameraDevice device) { device.close(); stop(); }
+                @Override public void onError(CameraDevice device, int error) { device.close(); reportStatus("Ошибка нативной камеры: " + error); stop(); }
             }, handler);
         } catch (Exception e) {
             reportStatus("Нативный тракт не запустился: " + e.getMessage());
+            stop();
         }
     }
 

@@ -8,16 +8,16 @@
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   body { margin: 0; min-height: 100vh; background: radial-gradient(1200px 600px at 50% -10%, #2a241d, var(--bg)); color: var(--ink); font: 16px/1.45 "Segoe UI", system-ui, sans-serif; }
-  main { max-width: 760px; margin: 0 auto; padding: 20px 16px 40px; }
-  h1 { font-size: 1.7rem; margin: 0 0 6px; letter-spacing: .01em; }
-  .lead { color: var(--muted); margin: 0 0 16px; }
-  .stage { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 12px; }
-  #view { display: block; width: auto; height: auto; max-width: 100%; max-height: 48vh; margin: 0 auto; border-radius: 12px; background: #0d0b09; }
-  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
-  button, .filebtn { appearance: none; border: 0; border-radius: 999px; padding: 10px 16px; font: inherit; background: var(--accent); color: #23180c; }
+  main { max-width: 760px; margin: 0 auto; padding: 6px 8px 24px; }
+  h1 { font-size: 1.1rem; margin: 0 0 4px; letter-spacing: .01em; }
+  .lead { display: none; }
+  .stage { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 5px; }
+  #view { display: block; width: auto; height: auto; max-width: 100%; max-height: calc(100vh - 175px); margin: 0 auto; border-radius: 8px; background: #0d0b09; }
+  .row { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 5px; }
+  button, .filebtn { appearance: none; border: 0; border-radius: 999px; padding: 7px 10px; font: inherit; background: var(--accent); color: #23180c; }
   button.secondary, .filebtn { background: #3a322b; color: var(--ink); }
-  #status { margin: 14px 0 0; padding: 14px; border-radius: 14px; background: #1c1814; white-space: pre-wrap; }
-  .meter { height: 8px; background: #2c261f; border-radius: 99px; overflow: hidden; margin-top: 10px; }
+  #status { margin: 5px 0 0; padding: 8px; border-radius: 10px; background: #1c1814; white-space: pre-wrap; }
+  .meter { height: 8px; background: #2c261f; border-radius: 99px; overflow: hidden; margin-top: 5px; }
   .meter > span { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #c9843a, var(--good)); }
   #preview { margin-top: 16px; }
   #preview img, #preview video { display: block; max-width: 100%; border-radius: 12px; }
@@ -33,7 +33,6 @@
     <div class="meter" aria-hidden="true"><span id="bar"></span></div>
     <div class="row">
       <button id="liveStart">Включить камеру</button>
-      <button id="nativeStart" class="secondary">Нативная камера</button>
       <button id="liveStop" class="secondary">Остановить</button>
     </div>
   </section>
@@ -42,6 +41,7 @@
   <details>
     <summary>Диагностика</summary>
     <div id="diagnostics">Появится после запуска камеры.</div>
+    <button id="nativeStart" class="secondary">Нативная камера</button>
   </details>
   <details>
     <summary>Восстановить из готового видео</summary>

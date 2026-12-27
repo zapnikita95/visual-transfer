@@ -14,6 +14,7 @@ TESTS = [
     "tests/test_vd04_bridge_modes.py",
     "tests/test_vd04_stream.py",
     "tests/test_vd04_schedule.py",
+    "tests/test_vd04_alignment.py",
     "tests/test_vd04_frame.py",
     "tests/test_vd04_limits.py",
     "tests/test_end_to_end.py",
